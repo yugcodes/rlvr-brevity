@@ -327,13 +327,14 @@ def run_vllm_rollouts(
                         )
 
                         # Compute exact thinking vs final-answer token counts (token-ID exact when single-token </think>).
+                        # Use the last </think> occurrence so literal mentions inside reasoning do not split prematurely.
                         if end_think_tok_id is not None and end_think_tok_id in resp_ids:
-                            et_idx = resp_ids.index(end_think_tok_id)
+                            et_idx = len(resp_ids) - 1 - resp_ids[::-1].index(end_think_tok_id)
                             has_end_think = True
                             think_toks = et_idx
                             answer_toks = max(0, len(resp_ids) - et_idx - 1)
                         else:
-                            end_think_pos = raw_text.find("</think>")
+                            end_think_pos = raw_text.rfind("</think>")
                             has_end_think = end_think_pos != -1
                             if has_end_think:
                                 think_part = raw_text[:end_think_pos]
@@ -446,10 +447,19 @@ def run_vllm_rollouts(
     return ordered, profile
 
 
+def resolve_audit_token_slice(response_len: int, max_audit_tokens: int | None) -> tuple[int, bool]:
+    """Return (tokens_to_audit, truncated_for_audit) without silently capping long traces."""
+    if max_audit_tokens is not None and max_audit_tokens > 0 and response_len > max_audit_tokens:
+        return int(max_audit_tokens), True
+    return int(response_len), False
+
+
 def run_pytorch_logprob_and_entropy_audit(
     cfg: E0AConfig,
     trajectories: list[dict],
     run_dir: Path,
+    *,
+    max_audit_tokens: int | None = None,
 ) -> dict:
     """Verify exact vLLM logprobs semantics AND measure exact full-vocab categorical entropy.
 
@@ -469,6 +479,9 @@ def run_pytorch_logprob_and_entropy_audit(
     n_per_t = int(cfg.entropy_audit_trajectories_per_temp)
     if n_per_t <= 0:
         return {"enabled": False}
+    effective_cap = (
+        max_audit_tokens if max_audit_tokens is not None else getattr(cfg, "entropy_audit_max_tokens", None)
+    )
 
     # Deterministically select n_per_t trajectories per temperature (rollout 0 of first n_per_t problems).
     selected: list[dict] = []
@@ -517,8 +530,8 @@ def run_pytorch_logprob_and_entropy_audit(
             p_ids = arr["prompt_token_ids"].tolist()
             r_ids = arr["response_token_ids"].tolist()
             vllm_lps = arr["sampled_token_logprobs"].astype(np.float64)
-            # Cap audited response tokens to 4096 per trajectory for fast exact audit if ultra-long
-            max_audit_r = min(len(r_ids), 4096)
+            # Audit full trajectory by default; if explicitly capped, record truncated_for_audit=True.
+            max_audit_r, truncated_for_audit = resolve_audit_token_slice(len(r_ids), effective_cap)
             r_ids_use = r_ids[:max_audit_r]
             vllm_lps_use = vllm_lps[:max_audit_r]
 
@@ -584,6 +597,8 @@ def run_pytorch_logprob_and_entropy_audit(
                 "temperature": temp,
                 "audited_tokens": int(max_audit_r),
                 "total_response_tokens": int(len(r_ids)),
+                "truncated_for_audit": bool(truncated_for_audit),
+                "audit_token_cap": int(effective_cap) if effective_cap is not None else None,
                 "vllm_mean_surprisal_nats": round(float(-np.mean(vllm_lps_use)), 5),
                 "pytorch_raw_mean_surprisal_nats": round(float(-np.mean(raw_lps_np)), 5),
                 "pytorch_temp_mean_surprisal_nats": round(float(-np.mean(temp_lps_np)), 5),
@@ -652,6 +667,9 @@ def run_pytorch_logprob_and_entropy_audit(
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "peak_cuda_allocated_mb": peak_alloc_mb,
         "peak_cuda_reserved_mb": peak_res_mb,
+        "audit_token_cap": int(effective_cap) if effective_cap is not None else None,
+        "any_truncated_for_audit": any(x["truncated_for_audit"] for x in per_traj_audit),
+        "n_truncated_for_audit": sum(1 for x in per_traj_audit if x["truncated_for_audit"]),
         "verified_logprobs_semantics": verified_semantics,
         "by_temperature": agg_by_temp,
         "per_trajectory": per_traj_audit,

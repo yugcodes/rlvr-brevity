@@ -41,7 +41,8 @@ def _alarm_timeout(seconds: int):
 def extract_answer_diagnostics(response_text: str) -> dict:
     """Extract last balanced ``\\boxed{...}`` and detect malformed/unboxed patterns."""
     # Check both full text and post-</think> portion if present.
-    end_think_pos = response_text.find("</think>")
+    # Use rfind so a literal "</think>" mention inside reasoning does not split prematurely.
+    end_think_pos = response_text.rfind("</think>")
     after_think_text = response_text[end_think_pos + len("</think>") :] if end_think_pos != -1 else response_text
 
     boxed_after = last_boxed(after_think_text)

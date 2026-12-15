@@ -92,6 +92,7 @@ class E0AConfig:
 
     # Sampling / entropy audit subset (exact PyTorch forward pass after vLLM closes)
     entropy_audit_trajectories_per_temp: int = 4
+    entropy_audit_max_tokens: int | None = None
 
     # Artifacts
     save_raw_text: bool = True

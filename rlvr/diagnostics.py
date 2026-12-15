@@ -35,6 +35,28 @@ _STRATEGY_SWITCH_RE = re.compile(
 )
 
 
+def paired_bootstrap_ci(
+    diffs: list[float],
+    *,
+    n_resamples: int = 5000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Deterministic paired bootstrap confidence interval for the mean of paired differences."""
+    if not diffs:
+        return 0.0, 0.0
+    arr = np.asarray(diffs, dtype=np.float64)
+    if arr.size == 1:
+        val = float(arr[0])
+        return val, val
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, arr.size, size=(n_resamples, arr.size))
+    means = arr[idx].mean(axis=1)
+    lo = float(np.quantile(means, alpha / 2.0))
+    hi = float(np.quantile(means, 1.0 - alpha / 2.0))
+    return lo, hi
+
+
 def _percentile(sorted_vals: list[float | int], q: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -82,7 +104,7 @@ def analyze_and_write_artifacts(
         rep4 = compute_repetition_rate(resp_ids, n=4)
         tr["rep4"] = round(float(rep4), 6) if rep4 is not None else 0.0
         txt = tr.get("raw_text") or ""
-        think_end = txt.find("</think>")
+        think_end = txt.rfind("</think>")
         think_txt = txt[:think_end] if think_end != -1 else txt
         refl_hits = _REFLECTION_RE.findall(think_txt)
         sw_hits = _STRATEGY_SWITCH_RE.findall(think_txt)
@@ -340,9 +362,12 @@ def analyze_and_write_artifacts(
             wins_b = sum(1 for d in diffs if d > 1e-12)
             wins_a = sum(1 for d in diffs if d < -1e-12)
             ties = len(diffs) - wins_a - wins_b
+            ci_lo, ci_hi = paired_bootstrap_ci(diffs, n_resamples=5000, alpha=0.05, seed=42)
             paired_comparisons[f"T{tb:.2f}_minus_T{ta:.2f}"] = {
                 "mean_solvability_diff": round(statistics.mean(diffs), 4),
-                "std_diff": round(statistics.pstdev(diffs), 4) if len(diffs) > 1 else 0.0,
+                "std_diff": round(statistics.stdev(diffs), 4) if len(diffs) > 1 else 0.0,
+                "std_diff_ddof": 1,
+                "bootstrap_ci95": [round(ci_lo, 4), round(ci_hi, 4)],
                 "wins_higher_temp": wins_b,
                 "wins_lower_temp": wins_a,
                 "ties": ties,
