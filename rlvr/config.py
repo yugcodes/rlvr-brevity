@@ -37,6 +37,7 @@ class E0AConfig:
     gpu_memory_utilization: float = 0.85
     max_model_len: int = 12288
     max_num_seqs: int = 32
+    max_num_batched_tokens: int | None = None
     enable_prefix_caching: bool = True
     enforce_eager: bool = False
     logprobs_mode: str = "raw_logprobs"
@@ -54,6 +55,7 @@ class E0AConfig:
     sample_seed: int = 42
 
     # Prompt
+    prompt_family: str = "deepseek_r1"
     use_native_chat_template: bool = True
     system_prompt: str | None = None
     enforce_thinking_prefix: bool = True
@@ -131,6 +133,7 @@ class E0AConfig:
                 "gpu_memory_utilization": self.gpu_memory_utilization,
                 "max_model_len": self.max_model_len,
                 "max_num_seqs": self.max_num_seqs,
+                "max_num_batched_tokens": self.max_num_batched_tokens,
                 "enable_prefix_caching": self.enable_prefix_caching,
                 "enforce_eager": self.enforce_eager,
                 "logprobs_mode": self.logprobs_mode,
@@ -146,6 +149,7 @@ class E0AConfig:
                 "sample_seed": self.sample_seed,
             },
             "prompt": {
+                "prompt_family": self.prompt_family,
                 "use_native_chat_template": self.use_native_chat_template,
                 "system_prompt": self.system_prompt,
                 "enforce_thinking_prefix": self.enforce_thinking_prefix,

@@ -20,6 +20,7 @@ from .advantages import (
     summarize_advantage_vector,
 )
 from .config import E0AConfig
+from .prompting import compute_mode_think_answer_tokens
 
 # Transparent regex heuristics for reflection/self-correction & strategy-switching cues.
 # Reported explicitly as lexical indicators, never conflated with verified semantic strategy diversity.
@@ -293,7 +294,12 @@ def analyze_and_write_artifacts(
                 "wrong_completed_mean_len": round(statistics.mean(wrong_comp_lens), 1) if wrong_comp_lens else 0.0,
                 "think_tokens_mean": round(statistics.mean(think_lens), 1),
                 "think_tokens_median": round(_percentile(think_lens, 0.50), 1),
+                "answer_tokens_mean": round(statistics.mean(x["answer_tokens"] for x in t_trajs), 1),
                 "answer_tokens_mean_given_end_think": round(statistics.mean(ans_lens), 1) if ans_lens else 0.0,
+                "think_open_rate": round(sum(x.get("has_think_open", True) for x in t_trajs) / n_trajs, 4),
+                "omitted_think_in_thinking_mode_rate": round(
+                    sum(x.get("omitted_think_in_thinking_mode", False) for x in t_trajs) / n_trajs, 4
+                ),
                 "end_think_rate": round(sum(x["has_end_think"] for x in t_trajs) / n_trajs, 4),
                 "eos_rate": round(sum(x["ended_with_eos"] for x in t_trajs) / n_trajs, 4),
                 "truncation_rate": round(sum(x["truncated"] for x in t_trajs) / n_trajs, 4),
@@ -416,6 +422,14 @@ def analyze_and_write_artifacts(
         "git_revision": git_rev.strip(),
         "model_checkpoint": cfg.model_checkpoint,
         "model_revision": model_rev,
+        "prompt_family": cfg.prompt_family,
+        "sampling": {
+            "temperatures": [float(t) for t in cfg.temperatures],
+            "top_p": float(cfg.top_p),
+            "top_k": int(cfg.top_k),
+            "max_new_tokens": int(cfg.max_new_tokens),
+            "rollouts_per_problem": int(cfg.rollouts_per_problem),
+        },
         "dataset_audit": dataset_audit,
         "prompt_token_audit_example": prompt_audit_sample,
         "temperatures": [float(t) for t in cfg.temperatures],
@@ -511,7 +525,8 @@ def _render_markdown_report(cfg: E0AConfig, summary: dict) -> str:
     lines = [
         f"# E0-A Sampling Temperature Qualification Report (`{summary['run_id']}`)",
         "",
-        f"- **Model:** `{summary['model_checkpoint']}` @ `{summary['model_revision']}` (`{cfg.dtype}`)",
+        f"- **Model:** `{summary['model_checkpoint']}` @ `{summary['model_revision']}` (`{cfg.dtype}`, `prompt_family={cfg.prompt_family}`)",
+        f"- **Sampling:** `top_p={cfg.top_p}`, `top_k={cfg.top_k}`, `max_new_tokens={cfg.max_new_tokens}`",
         f"- **Dataset:** `{summary['dataset_audit']['repository']}` @ `{summary['dataset_audit']['revision']}` "
         f"(`{summary['dataset_audit']['sampled_unique_problems']}` unique decontaminated training candidates, seed `{cfg.sample_seed}`)",
         f"- **Matrix:** `{cfg.unique_problems}` problems × `{len(cfg.temperatures)}` temperatures × `{cfg.rollouts_per_problem}` rollouts = `{cfg.unique_problems * len(cfg.temperatures) * cfg.rollouts_per_problem}` trajectories (zero gradients applied)",

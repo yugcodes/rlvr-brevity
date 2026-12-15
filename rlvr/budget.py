@@ -42,7 +42,7 @@ from .inference import (
     _write_trajectories_atomic,
     load_completed_trajectories,
 )
-from .prompting import resolve_e0a_stop_tokens
+from .prompting import compute_mode_think_answer_tokens, resolve_e0a_stop_tokens, resolve_think_token_ids
 from .verifier import verify_response
 
 ATTRIBUTION_BUCKETS = (
@@ -82,6 +82,7 @@ class E0BConfig:
     model_checkpoint: str = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
     model_local_dir: str = "/workspace/data/models/DeepSeek-R1-Distill-Qwen-1.5B"
     model_revision: str = "resolve_and_pin"
+    prompt_family: str = "deepseek_r1"
     dtype: str = "bfloat16"
     gpu_memory_utilization: float = 0.85
     max_model_len_16k: int = 17408
@@ -318,17 +319,20 @@ def compute_think_answer_counts(
     raw_text: str,
     tokenizer,
     end_think_tok_id: int | None,
+    *,
+    prompt_family: str = "deepseek_r1",
+    think_open_tok_id: int | None = None,
 ) -> tuple[bool, int, int]:
-    """Compute (has_end_think, think_tokens, answer_tokens) using the last </think>."""
-    if end_think_tok_id is not None and end_think_tok_id in resp_ids:
-        et_idx = len(resp_ids) - 1 - resp_ids[::-1].index(end_think_tok_id)
-        return True, int(et_idx), max(0, len(resp_ids) - et_idx - 1)
-    end_think_pos = raw_text.rfind("</think>")
-    if end_think_pos != -1:
-        think_part = raw_text[:end_think_pos]
-        think_toks = len(tokenizer(think_part, add_special_tokens=False).input_ids)
-        return True, int(think_toks), max(0, len(resp_ids) - think_toks)
-    return False, len(resp_ids), 0
+    """Compute (has_end_think, think_tokens, answer_tokens) via shared mode-aware helper."""
+    ta = compute_mode_think_answer_tokens(
+        resp_ids,
+        raw_text,
+        prompt_family=prompt_family,
+        think_open_tok_id=think_open_tok_id,
+        think_close_tok_id=end_think_tok_id,
+        tokenizer=tokenizer,
+    )
+    return bool(ta["has_end_think"]), int(ta["think_tokens"]), int(ta["answer_tokens"])
 
 
 def slice_trajectory_at_budget(
@@ -382,7 +386,12 @@ def slice_trajectory_at_budget(
         timeout_seconds=verifier_timeout_seconds,
     )
     has_end_think, think_toks, answer_toks = compute_think_answer_counts(
-        used_ids, raw_text, tokenizer, end_think_tok_id
+        used_ids,
+        raw_text,
+        tokenizer,
+        end_think_tok_id,
+        prompt_family=record.get("prompt_family", "deepseek_r1"),
+        think_open_tok_id=resolve_think_token_ids(tokenizer)[0] if tokenizer is not None else None,
     )
     rep4 = compute_repetition_rate(used_ids, n=4)
     seq_lp = float(sum(used_lps))
@@ -971,9 +980,19 @@ def extend_requests_to_budget(
             reward_incorrect=cfg.reward_incorrect,
             timeout_seconds=cfg.verifier_timeout_seconds,
         )
-        has_end_think, think_toks, answer_toks = compute_think_answer_counts(
-            full_ids, raw_text, tokenizer, end_think_tok_id
+        think_open_tok_id, _ = resolve_think_token_ids(tokenizer)
+        pf = item["record"].get("prompt_family", getattr(cfg, "prompt_family", "deepseek_r1"))
+        ta = compute_mode_think_answer_tokens(
+            full_ids,
+            raw_text,
+            prompt_family=pf,
+            think_open_tok_id=think_open_tok_id,
+            think_close_tok_id=end_think_tok_id,
+            tokenizer=tokenizer,
         )
+        has_end_think = ta["has_end_think"]
+        think_toks = ta["think_tokens"]
+        answer_toks = ta["answer_tokens"]
         rep4 = compute_repetition_rate(full_ids, n=4)
         seq_lp = float(sum(full_lps))
         mean_lp = float(seq_lp / max(len(full_lps), 1))

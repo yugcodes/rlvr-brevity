@@ -17,7 +17,13 @@ from pathlib import Path
 import numpy as np
 
 from .config import E0AConfig
-from .prompting import RenderedPrompt, resolve_e0a_stop_tokens
+from .prompting import (
+    RenderedPrompt,
+    compute_mode_think_answer_tokens,
+    resolve_e0a_stop_tokens,
+    resolve_think_token_ids,
+    verify_stop_token_ids,
+)
 from .verifier import verify_response
 
 
@@ -166,14 +172,60 @@ def load_completed_trajectories(traj_path: Path, token_dir: Path | None = None) 
     return done
 
 
+def build_vllm_engine_kwargs(cfg: E0AConfig) -> dict:
+    """Build deterministic vLLM LLM(**kwargs) dictionary from config."""
+    llm_kwargs = dict(
+        model=cfg.model_local_dir,
+        dtype=cfg.dtype,
+        kv_cache_dtype="auto",
+        logprobs_mode=cfg.logprobs_mode,
+        generation_config="vllm",
+        enable_prefix_caching=cfg.enable_prefix_caching,
+        enforce_eager=cfg.enforce_eager,
+        tensor_parallel_size=cfg.tensor_parallel_size,
+        max_model_len=cfg.max_model_len,
+        max_num_seqs=cfg.max_num_seqs,
+        gpu_memory_utilization=cfg.gpu_memory_utilization,
+        max_logprobs=20,
+        async_scheduling=False,
+    )
+    if getattr(cfg, "max_num_batched_tokens", None) is not None:
+        llm_kwargs["max_num_batched_tokens"] = int(cfg.max_num_batched_tokens)
+    return llm_kwargs
+
+
+def shutdown_vllm_engine(llm) -> None:
+    """Cleanly shut down a vLLM LLM instance and release CUDA memory."""
+    try:
+        if hasattr(llm, "llm_engine") and hasattr(llm.llm_engine, "engine_core"):
+            llm.llm_engine.engine_core.shutdown()
+    except Exception:
+        pass
+    del llm
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def run_vllm_rollouts(
     cfg: E0AConfig,
     problems: list[dict],
     rendered_prompts: list[RenderedPrompt],
     tokenizer,
     run_dir: Path,
+    *,
+    llm=None,
+    shared_engine_init_s: float | None = None,
 ) -> tuple[list[dict], dict]:
-    """Execute all missing (problem, temperature, rollout) requests with resumable persistence."""
+    """Execute all missing (problem, temperature, rollout) requests with resumable persistence.
+
+    When ``llm`` is provided, reuses the caller's warm vLLM engine without tearing it down.
+    """
     from vllm import LLM, SamplingParams, TokensPrompt
 
     traj_path = run_dir / "trajectories.jsonl"
@@ -197,9 +249,11 @@ def run_vllm_rollouts(
         if traj_path.exists():
             traj_path.unlink()
 
-    stop_ids = resolve_e0a_stop_tokens(cfg.model_local_dir, tokenizer)
-    end_think_ids = tokenizer("</think>", add_special_tokens=False).input_ids
-    end_think_tok_id = end_think_ids[0] if len(end_think_ids) == 1 else None
+    stop_ids = verify_stop_token_ids(
+        resolve_e0a_stop_tokens(cfg.model_local_dir, tokenizer),
+        cfg.prompt_family,
+    )
+    think_open_tok_id, think_close_tok_id = resolve_think_token_ids(tokenizer)
 
     # Plan requests per temperature so each temperature's exact wall-clock & GPU profile is clean.
     pending_by_temp: dict[float, list[dict]] = {}
@@ -207,6 +261,7 @@ def run_vllm_rollouts(
     for t_idx, temp in enumerate(cfg.temperatures):
         pending_by_temp[temp] = []
         for p_idx, (prob, rprompt) in enumerate(zip(problems, rendered_prompts, strict=True)):
+            seed_p_idx = int(prob.get("sample_index", p_idx))
             for r_idx in range(cfg.rollouts_per_problem):
                 total_expected += 1
                 req_id = make_request_id(prob["canon_id"], temp, r_idx)
@@ -219,8 +274,9 @@ def run_vllm_rollouts(
                         "temp_idx": t_idx,
                         "temperature": float(temp),
                         "problem_index": p_idx,
+                        "sample_index": seed_p_idx,
                         "rollout_index": r_idx,
-                        "seed": make_generation_seed(cfg.seed, p_idx, t_idx, r_idx),
+                        "seed": make_generation_seed(cfg.seed, seed_p_idx, t_idx, r_idx),
                         "problem": prob,
                         "rendered_prompt": rprompt,
                     }
@@ -233,31 +289,31 @@ def run_vllm_rollouts(
     )
 
     per_temp_profile: dict[str, dict] = dict(prior_profile.get("per_temperature", {}))
-    engine_init_s = float(prior_profile.get("engine_init_s", 0.0))
+    engine_init_s = float(
+        shared_engine_init_s if shared_engine_init_s is not None else prior_profile.get("engine_init_s", 0.0)
+    )
     overall_gpu: dict = dict(prior_profile.get("overall_gpu", {}))
+    owns_llm = llm is None
 
     if total_pending > 0:
         global_sampler = GPUSampler(interval_s=1.0)
         global_sampler.start()
-        t_init = time.perf_counter()
-        llm_kwargs = dict(
-            model=cfg.model_local_dir,
-            dtype=cfg.dtype,
-            kv_cache_dtype="auto",
-            logprobs_mode=cfg.logprobs_mode,
-            generation_config="vllm",
-            enable_prefix_caching=cfg.enable_prefix_caching,
-            enforce_eager=cfg.enforce_eager,
-            tensor_parallel_size=cfg.tensor_parallel_size,
-            max_model_len=cfg.max_model_len,
-            max_num_seqs=cfg.max_num_seqs,
-            gpu_memory_utilization=cfg.gpu_memory_utilization,
-            max_logprobs=20,
-            async_scheduling=False,
-        )
-        llm = LLM(**llm_kwargs)
-        engine_init_s = time.perf_counter() - t_init
-        print(f"[E0-A] vLLM engine ready in {engine_init_s:.1f}s (logprobs_mode={cfg.logprobs_mode})", flush=True)
+        if owns_llm:
+            t_init = time.perf_counter()
+            llm = LLM(**build_vllm_engine_kwargs(cfg))
+            engine_init_s = time.perf_counter() - t_init
+            print(
+                f"[E0-A] vLLM engine ready in {engine_init_s:.1f}s "
+                f"(logprobs_mode={cfg.logprobs_mode}, max_num_seqs={cfg.max_num_seqs}, "
+                f"max_num_batched_tokens={cfg.max_num_batched_tokens})",
+                flush=True,
+            )
+        else:
+            print(
+                f"[E0-A] Reusing warm vLLM engine "
+                f"(logprobs_mode={cfg.logprobs_mode}, max_num_seqs={cfg.max_num_seqs})",
+                flush=True,
+            )
 
         try:
             for temp in cfg.temperatures:
@@ -326,23 +382,15 @@ def run_vllm_rollouts(
                             timeout_seconds=cfg.verifier_timeout_seconds,
                         )
 
-                        # Compute exact thinking vs final-answer token counts (token-ID exact when single-token </think>).
-                        # Use the last </think> occurrence so literal mentions inside reasoning do not split prematurely.
-                        if end_think_tok_id is not None and end_think_tok_id in resp_ids:
-                            et_idx = len(resp_ids) - 1 - resp_ids[::-1].index(end_think_tok_id)
-                            has_end_think = True
-                            think_toks = et_idx
-                            answer_toks = max(0, len(resp_ids) - et_idx - 1)
-                        else:
-                            end_think_pos = raw_text.rfind("</think>")
-                            has_end_think = end_think_pos != -1
-                            if has_end_think:
-                                think_part = raw_text[:end_think_pos]
-                                think_toks = len(tokenizer(think_part, add_special_tokens=False).input_ids)
-                                answer_toks = max(0, len(resp_ids) - think_toks)
-                            else:
-                                think_toks = len(resp_ids)
-                                answer_toks = 0
+                        # Mode-aware thinking vs final-answer token accounting.
+                        ta = compute_mode_think_answer_tokens(
+                            resp_ids,
+                            raw_text,
+                            prompt_family=cfg.prompt_family,
+                            think_open_tok_id=think_open_tok_id,
+                            think_close_tok_id=think_close_tok_id,
+                            tokenizer=tokenizer,
+                        )
 
                         seq_lp = float(sum(sampled_lps))
                         mean_lp = float(seq_lp / max(len(sampled_lps), 1))
@@ -361,14 +409,20 @@ def run_vllm_rollouts(
                             "canon_id": r["problem"]["canon_id"],
                             "source_id": r["problem"]["source_id"],
                             "problem_index": r["problem_index"],
+                            "sample_index": r["sample_index"],
+                            "prompt_family": cfg.prompt_family,
                             "temperature": r["temperature"],
+                            "top_p": float(cfg.top_p),
+                            "top_k": int(cfg.top_k),
                             "rollout_index": r["rollout_index"],
                             "generation_seed": r["seed"],
                             "prompt_tokens": len(p_ids),
                             "response_tokens": len(resp_ids),
-                            "think_tokens": think_toks,
-                            "answer_tokens": answer_toks,
-                            "has_end_think": has_end_think,
+                            "think_tokens": ta["think_tokens"],
+                            "answer_tokens": ta["answer_tokens"],
+                            "has_think_open": ta["has_think_open"],
+                            "has_end_think": ta["has_end_think"],
+                            "omitted_think_in_thinking_mode": ta["omitted_think_in_thinking_mode"],
                             "ended_with_eos": ended_with_eos,
                             "finish_reason": finish_reason,
                             "truncated": truncated,
@@ -411,20 +465,8 @@ def run_vllm_rollouts(
                     flush=True,
                 )
         finally:
-            try:
-                if hasattr(llm, "llm_engine") and hasattr(llm.llm_engine, "engine_core"):
-                    llm.llm_engine.engine_core.shutdown()
-            except Exception:
-                pass
-            del llm
-            gc.collect()
-            try:
-                import torch
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+            if owns_llm:
+                shutdown_vllm_engine(llm)
             overall_gpu = global_sampler.stop()
 
     # Return deterministically ordered, guaranteed deduplicated complete list of trajectories,
@@ -439,6 +481,11 @@ def run_vllm_rollouts(
 
     profile = {
         "engine_init_s": round(engine_init_s, 2),
+        "reused_warm_engine": not owns_llm,
+        "max_model_len": int(cfg.max_model_len),
+        "max_num_seqs": int(cfg.max_num_seqs),
+        "max_num_batched_tokens": cfg.max_num_batched_tokens,
+        "gpu_memory_utilization": float(cfg.gpu_memory_utilization),
         "logprobs_mode": cfg.logprobs_mode,
         "stop_token_ids": stop_ids,
         "overall_gpu": overall_gpu,
@@ -454,12 +501,68 @@ def resolve_audit_token_slice(response_len: int, max_audit_tokens: int | None) -
     return int(response_len), False
 
 
+def compute_filtered_logprobs(
+    logits,
+    targets,
+    *,
+    temperature: float,
+    top_p: float = 1.0,
+    top_k: int = -1,
+):
+    """Compute exact temperature + top-k + top-p (nucleus) filtered log-probabilities.
+
+    Applies vLLM's canonical filtering order:
+    1. Divide logits by ``temperature``.
+    2. If ``top_k > 0`` and ``top_k < vocab_size``, retain only the top-``k`` logits.
+    3. If ``top_p < 1.0``, retain the smallest prefix of remaining tokens whose cumulative
+       probability reaches ``top_p`` (always retaining rank 0).
+    4. Renormalize over the retained support via ``log_softmax``.
+
+    Returns ``(tok_filtered_logp, kept_prob_mass, target_in_support)`` where
+    ``tok_filtered_logp`` is ``-inf`` for out-of-support targets and ``kept_prob_mass``
+    is the total temperature-scaled probability mass retained by the filter.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    scaled = logits.float() / float(temperature)
+    logp_temp = F.log_softmax(scaled, dim=-1)
+    p_temp = logp_temp.exp()
+
+    sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+    sorted_p_temp = p_temp.gather(-1, sorted_idx)
+    vocab_size = scaled.size(-1)
+
+    keep_sorted = torch.ones_like(sorted_logits, dtype=torch.bool)
+    if top_k is not None and int(top_k) > 0 and int(top_k) < vocab_size:
+        keep_sorted[:, int(top_k) :] = False
+
+    masked_after_k = sorted_logits.masked_fill(~keep_sorted, float("-inf"))
+    if top_p is not None and float(top_p) < 1.0:
+        p_after_k = F.softmax(masked_after_k, dim=-1)
+        cdf = torch.cumsum(p_after_k, dim=-1)
+        keep_p = (cdf - p_after_k) < float(top_p)
+        keep_p[:, 0] = True
+        keep_sorted = keep_sorted & keep_p
+
+    kept_mass = (sorted_p_temp * keep_sorted.float()).sum(dim=-1)
+    filtered_sorted_logits = sorted_logits.masked_fill(~keep_sorted, float("-inf"))
+    filtered_sorted_logp = F.log_softmax(filtered_sorted_logits, dim=-1)
+
+    filtered_logp = torch.full_like(scaled, float("-inf"))
+    filtered_logp.scatter_(-1, sorted_idx, filtered_sorted_logp)
+    tok_filtered = filtered_logp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    target_in_support = torch.isfinite(tok_filtered)
+    return tok_filtered, kept_mass, target_in_support
+
+
 def run_pytorch_logprob_and_entropy_audit(
     cfg: E0AConfig,
     trajectories: list[dict],
     run_dir: Path,
     *,
     max_audit_tokens: int | None = None,
+    model=None,
 ) -> dict:
     """Verify exact vLLM logprobs semantics AND measure exact full-vocab categorical entropy.
 
@@ -511,12 +614,14 @@ def run_pytorch_logprob_and_entropy_audit(
     t0 = time.perf_counter()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    model = AutoModelForCausalLM.from_pretrained(
-        cfg.model_local_dir,
-        torch_dtype=torch.bfloat16,
-        device_map="cuda",
-    )
-    model.eval()
+    owns_model = model is None
+    if owns_model:
+        model = AutoModelForCausalLM.from_pretrained(
+            cfg.model_local_dir,
+            torch_dtype=torch.bfloat16,
+            device_map="cuda",
+        )
+        model.eval()
     lm_weight = model.lm_head.weight.detach()
     lm_bias = model.lm_head.bias.detach() if getattr(model.lm_head, "bias", None) is not None else None
 
@@ -545,6 +650,7 @@ def run_pytorch_logprob_and_entropy_audit(
             temp = float(tr["temperature"])
             raw_lps_all, temp_lps_all, nuc_lps_all = [], [], []
             raw_ent_all, temp_ent_all = [], []
+            n_outside_filtered = 0
 
             for c0 in range(0, max_audit_r, chunk_size):
                 c1 = min(c0 + chunk_size, max_audit_r)
@@ -565,17 +671,23 @@ def run_pytorch_logprob_and_entropy_audit(
                 ent_temp = -(p_temp * logp_temp).sum(dim=-1)
                 tok_temp = logp_temp.gather(-1, t_c.unsqueeze(-1)).squeeze(-1)
 
-                # 3. Nucleus-filtered (top_p = cfg.top_p) at temperature T (exact check on first chunk!)
+                # 3. Top-k + nucleus (top_p) filtered at temperature T (exact check on first chunk!)
                 if c0 == 0:
-                    sorted_p, sorted_idx = torch.sort(p_temp, descending=True, dim=-1)
-                    cdf = torch.cumsum(sorted_p, dim=-1)
-                    # Keep smallest prefix with cdf >= top_p (always keep rank 0)
-                    keep_sorted = (cdf - sorted_p) < float(cfg.top_p)
-                    keep_sorted[:, 0] = True
-                    # Scatter back to vocab mask
-                    nuc_mass = (sorted_p * keep_sorted.float()).sum(dim=-1)  # [C]
-                    tok_nuc = tok_temp - torch.log(nuc_mass.clamp_min(1e-12))
-                    nuc_lps_all.append(tok_nuc.cpu().numpy())
+                    tok_filt, kept_mass, in_support = compute_filtered_logprobs(
+                        logits,
+                        t_c,
+                        temperature=temp,
+                        top_p=float(cfg.top_p),
+                        top_k=int(cfg.top_k),
+                    )
+                    n_outside_filtered += int((~in_support).sum().item())
+                    # Fallback to renormalized tok_temp only if BF16 boundary tie pushed a sampled token out
+                    safe_filt = torch.where(
+                        in_support,
+                        tok_filt,
+                        tok_temp - torch.log(kept_mass.clamp_min(1e-12)),
+                    )
+                    nuc_lps_all.append(safe_filt.cpu().numpy())
 
                 raw_lps_all.append(tok_raw.cpu().numpy())
                 temp_lps_all.append(tok_temp.cpu().numpy())
@@ -595,6 +707,8 @@ def run_pytorch_logprob_and_entropy_audit(
             entry = {
                 "request_id": tr["request_id"],
                 "temperature": temp,
+                "top_p": float(cfg.top_p),
+                "top_k": int(cfg.top_k),
                 "audited_tokens": int(max_audit_r),
                 "total_response_tokens": int(len(r_ids)),
                 "truncated_for_audit": bool(truncated_for_audit),
@@ -608,6 +722,8 @@ def run_pytorch_logprob_and_entropy_audit(
                 "max_abs_diff_vllm_vs_raw_logits": round(float(np.max(diff_raw)), 5),
                 "mean_abs_diff_vllm_vs_temp_scaled": round(float(np.mean(diff_temp)), 5),
                 "mean_abs_diff_vllm_vs_nucleus_chunk0": round(float(np.mean(diff_nuc)), 5),
+                "mean_abs_diff_vllm_vs_filtered_chunk0": round(float(np.mean(diff_nuc)), 5),
+                "n_targets_outside_filtered_support_chunk0": int(n_outside_filtered),
             }
             per_traj_audit.append(entry)
             by_temp_summary[f"{temp:.2f}"].append(entry)
@@ -617,9 +733,10 @@ def run_pytorch_logprob_and_entropy_audit(
 
     peak_alloc_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
     peak_res_mb = round(torch.cuda.max_memory_reserved() / (1024 * 1024), 1)
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
+    if owns_model:
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
 
     agg_by_temp = {}
     for tk, items in by_temp_summary.items():
@@ -646,21 +763,42 @@ def run_pytorch_logprob_and_entropy_audit(
             ),
         }
 
-    # Determine empirically verified logprob distribution across non-1.0 temperatures.
+    # Determine empirically verified logprob distribution across non-1.0 temperatures (or T=1 vs filtered).
     non1 = [x for x in per_traj_audit if abs(x["temperature"] - 1.0) > 1e-3]
+    filt_label = "top_k_and_top_p_filtered" if int(cfg.top_k) > 0 else "nucleus_filtered_top_p"
     if non1:
         m_raw = float(np.mean([x["mean_abs_diff_vllm_vs_raw_logits"] for x in non1]))
         m_temp = float(np.mean([x["mean_abs_diff_vllm_vs_temp_scaled"] for x in non1]))
-        m_nuc = float(np.mean([x["mean_abs_diff_vllm_vs_nucleus_chunk0"] for x in non1]))
-        best = min([("raw_unscaled_logits_T1", m_raw), ("temperature_scaled_logits", m_temp), ("nucleus_filtered_top_p", m_nuc)], key=lambda kv: kv[1])
+        m_nuc = float(np.mean([x["mean_abs_diff_vllm_vs_filtered_chunk0"] for x in non1]))
+        best = min(
+            [
+                ("raw_unscaled_logits_T1", m_raw),
+                ("temperature_scaled_logits", m_temp),
+                (filt_label, m_nuc),
+            ],
+            key=lambda kv: kv[1],
+        )
         verified_semantics = {
             "identified_distribution": best[0],
             "mean_abs_diff_raw_nats": round(m_raw, 5),
             "mean_abs_diff_temp_scaled_nats": round(m_temp, 5),
             "mean_abs_diff_nucleus_nats": round(m_nuc, 5),
+            "mean_abs_diff_filtered_nats": round(m_nuc, 5),
+        }
+    elif per_traj_audit:
+        m_raw = float(np.mean([x["mean_abs_diff_vllm_vs_raw_logits"] for x in per_traj_audit]))
+        m_nuc = float(np.mean([x["mean_abs_diff_vllm_vs_filtered_chunk0"] for x in per_traj_audit]))
+        ident = "raw_unscaled_logits_T1" if m_raw <= m_nuc else filt_label
+        verified_semantics = {
+            "identified_distribution": ident,
+            "note": "only_T1_audited_raw_equals_temp_scaled",
+            "mean_abs_diff_raw_nats": round(m_raw, 5),
+            "mean_abs_diff_temp_scaled_nats": round(m_raw, 5),
+            "mean_abs_diff_nucleus_nats": round(m_nuc, 5),
+            "mean_abs_diff_filtered_nats": round(m_nuc, 5),
         }
     else:
-        verified_semantics = {"identified_distribution": "only_T1_audited"}
+        verified_semantics = {"identified_distribution": "no_trajectories_audited"}
 
     return {
         "enabled": True,
