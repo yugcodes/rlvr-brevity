@@ -38,6 +38,8 @@ def build_user_message(problem: str, answer_format: str = "boxed") -> str:
     clean = problem.strip()
     if answer_format == "boxed":
         return f"{clean}\n\nPlease reason step by step, and put your final answer within \\boxed{{}}."
+    if answer_format == "raw":
+        return clean
     raise ValueError(f"Unsupported answer_format: {answer_format!r}")
 
 
