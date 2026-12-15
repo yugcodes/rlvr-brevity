@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environments & secrets
+.venv/
+venv/
+.env
+.env.*
+
+# Heavy training/eval artifacts & model weights
+outputs/
+checkpoints/
+data/
+runs/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.parquet
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
