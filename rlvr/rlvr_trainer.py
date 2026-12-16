@@ -158,12 +158,12 @@ class RlvrTrainer:
         sampling_temperature: float = 0.80,
         length_norm_constant: float = 4096.0,
         gradient_checkpointing: bool = False,
-        gc_threshold_tokens: int | None = 4096,
+        gc_threshold_tokens: int | None = 9216,
         weight_decay: float = 0.0,
         betas: tuple[float, float] = (0.9, 0.999),
         max_grad_norm: float = 1.0,
-        logit_chunk_size: int = 512,
-        compile_loss: bool = False,
+        logit_chunk_size: int = 2048,
+        compile_loss: bool = True,
     ):
         if float(sampling_temperature) <= 0.0:
             raise ValueError(f"sampling_temperature must be > 0, got {sampling_temperature}")
@@ -365,7 +365,7 @@ class RlvrTrainer:
         rollouts: Sequence[RlvrRollout],
         advantages: Sequence[float],
         *,
-        microbatch_size: int | None = 2,
+        microbatch_size: int | None = 1,
         adv_tol: float = 1e-12,
     ) -> dict:
         """Execute one exact on-policy RLVR gradient step over a logical batch of rollouts.
@@ -434,12 +434,15 @@ class RlvrTrainer:
         selective_gc = (not self.gradient_checkpointing) and (self.gc_threshold_tokens is not None)
 
         total_loss_t = torch.zeros((), dtype=torch.float64, device=device)
-        ent_sum = 0.0
-        lp_sum = 0.0
+        ent_sum_t = torch.zeros((), dtype=torch.float64, device=device)
+        lp_sum_t = torch.zeros((), dtype=torch.float64, device=device)
+        all_chunks_finite_t = torch.ones((), dtype=torch.bool, device=device)
+        lp_diff_abs_sum_t = torch.zeros((), dtype=torch.float64, device=device)
+        lp_diff_max_t = torch.zeros((), dtype=torch.float64, device=device)
+        lp_diff_count_t = torch.zeros((), dtype=torch.long, device=device)
+        zero_f64 = torch.zeros((), dtype=torch.float64, device=device)
+        zero_i64 = torch.zeros((), dtype=torch.long, device=device)
         tok_count = 0
-        lp_diff_abs_sum = 0.0
-        lp_diff_max = 0.0
-        lp_diff_count = 0
         gc_triggered = 0
 
         try:
@@ -453,6 +456,8 @@ class RlvrTrainer:
                         gc_triggered += 1
 
                 ids, attn, resp_mask = build_response_batch(mb_rollouts, self.pad_id, device)
+                # For mb=1 (zero padding), pass attention_mask=None so HF dispatches directly to Flash/cuDNN SDPA.
+                attn_arg = None if len(mb_rollouts) == 1 else attn
                 flat_targets = torch.tensor(
                     [tok for r in mb_rollouts for tok in r.response_ids],
                     dtype=torch.long,
@@ -466,18 +471,24 @@ class RlvrTrainer:
                     coeff_list.extend([c_val] * len(rollouts[idx_i].response_ids))
 
                 if use_hidden_slice:
-                    out = self.model.model(input_ids=ids, attention_mask=attn, use_cache=False)
+                    out = self.model.model(input_ids=ids, attention_mask=attn_arg, use_cache=False)
                     hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
                     resp_hidden = hidden[:, :-1][resp_mask]
                     work_dtype = torch.float64 if resp_hidden.dtype == torch.float64 else torch.float32
                 else:
-                    logits = self.model(input_ids=ids, attention_mask=attn, use_cache=False).logits
+                    logits = self.model(input_ids=ids, attention_mask=attn_arg, use_cache=False).logits
                     resp_logits = logits[:, :-1][resp_mask]
                     work_dtype = torch.float64 if resp_logits.dtype == torch.float64 else torch.float32
 
                 flat_coeffs = torch.tensor(coeff_list, dtype=work_dtype, device=device)
                 n_tok = int(flat_targets.numel())
-                mb_pt_lps_cpu: list[Tensor] = []
+                has_vllm_lps = any(
+                    r.vllm_logprobs is not None and len(r.vllm_logprobs) == len(r.response_ids)
+                    for r in mb_rollouts
+                )
+                mb_pt_lps = (
+                    torch.empty((n_tok,), dtype=torch.float32, device=device) if has_vllm_lps else None
+                )
 
                 if use_hidden_slice:
                     grad_h = torch.zeros_like(resp_hidden)
@@ -491,16 +502,16 @@ class RlvrTrainer:
                             flat_coeffs[start:end],
                             self.inv_temperature,
                         )
-                        if not bool(torch.isfinite(chunk_loss).item()):
-                            raise FloatingPointError("nonfinite RLVR chunk loss")
+                        all_chunks_finite_t &= torch.isfinite(chunk_loss.detach())
                         grads = torch.autograd.grad(chunk_loss, (h_chunk, *lm_params))
                         grad_h[start:end] = grads[0].to(dtype=resp_hidden.dtype)
                         _accumulate_param_grads(lm_params, grads[1:])
                         total_loss_t.add_(chunk_loss.detach().to(dtype=torch.float64))
-                        ent_sum += float(ent.double().sum().item())
-                        lp_sum += float(sampled_lp.double().sum().item())
+                        ent_sum_t.add_(ent.double().sum())
+                        lp_sum_t.add_(sampled_lp.double().sum())
                         tok_count += (end - start)
-                        mb_pt_lps_cpu.append(sampled_lp.float().cpu())
+                        if mb_pt_lps is not None:
+                            mb_pt_lps[start:end] = sampled_lp.float()
                         del h_chunk, z_chunk, chunk_loss, sampled_lp, ent, grads
                     resp_hidden.backward(grad_h)
                     del ids, attn, resp_mask, out, hidden, resp_hidden, grad_h
@@ -515,38 +526,56 @@ class RlvrTrainer:
                             flat_coeffs[start:end],
                             self.inv_temperature,
                         )
-                        if not bool(torch.isfinite(chunk_loss).item()):
-                            raise FloatingPointError("nonfinite RLVR chunk loss")
+                        all_chunks_finite_t &= torch.isfinite(chunk_loss.detach())
                         (g_chunk,) = torch.autograd.grad(chunk_loss, (z_chunk,))
                         grad_z[start:end] = g_chunk.to(dtype=resp_logits.dtype)
                         total_loss_t.add_(chunk_loss.detach().to(dtype=torch.float64))
-                        ent_sum += float(ent.double().sum().item())
-                        lp_sum += float(sampled_lp.double().sum().item())
+                        ent_sum_t.add_(ent.double().sum())
+                        lp_sum_t.add_(sampled_lp.double().sum())
                         tok_count += (end - start)
-                        mb_pt_lps_cpu.append(sampled_lp.float().cpu())
+                        if mb_pt_lps is not None:
+                            mb_pt_lps[start:end] = sampled_lp.float()
                         del z_chunk, chunk_loss, sampled_lp, ent, g_chunk
                     resp_logits.backward(grad_z)
                     del ids, attn, resp_mask, logits, resp_logits, grad_z
 
-                # Compare PyTorch temperature-scaled logprobs against vLLM sampled logprobs
-                if mb_pt_lps_cpu:
-                    pt_cat = torch.cat(mb_pt_lps_cpu, dim=0)
+                # Compare PyTorch temperature-scaled logprobs against vLLM sampled logprobs purely on GPU (0 syncs).
+                if mb_pt_lps is not None:
                     offset = 0
                     for r in mb_rollouts:
                         rlen = len(r.response_ids)
-                        if r.vllm_logprobs is not None and len(r.vllm_logprobs) == rlen:
-                            v_t = torch.tensor(r.vllm_logprobs, dtype=torch.float32)
-                            diff = (pt_cat[offset : offset + rlen] - v_t).abs()
-                            if bool(torch.isfinite(diff).all().item()):
-                                lp_diff_abs_sum += float(diff.double().sum().item())
-                                lp_diff_max = max(lp_diff_max, float(diff.max().item()))
-                                lp_diff_count += rlen
+                        if r.vllm_logprobs is not None and len(r.vllm_logprobs) == rlen and rlen > 0:
+                            v_t = torch.tensor(r.vllm_logprobs, dtype=torch.float32, device=device)
+                            diff = (mb_pt_lps[offset : offset + rlen] - v_t).abs()
+                            diff_fin = torch.isfinite(diff).all()
+                            lp_diff_abs_sum_t.add_(torch.where(diff_fin, diff.double().sum(), zero_f64))
+                            lp_diff_max_t = torch.maximum(
+                                lp_diff_max_t,
+                                torch.where(diff_fin, diff.double().max(), zero_f64),
+                            )
+                            lp_diff_count_t.add_(
+                                torch.where(
+                                    diff_fin,
+                                    torch.tensor(rlen, dtype=torch.long, device=device),
+                                    zero_i64,
+                                )
+                            )
                         offset += rlen
 
-                del flat_targets, flat_coeffs, mb_pt_lps_cpu
+                del flat_targets, flat_coeffs, mb_pt_lps
         finally:
             if selective_gc:
                 self._set_gradient_checkpointing(False)
+
+        # Single device->host sync for all chunk-level scalars & finite guard before optimizer step.
+        if not bool(all_chunks_finite_t.item()):
+            self.model.zero_grad(set_to_none=True)
+            raise FloatingPointError("nonfinite RLVR chunk loss")
+        scalar_vec = torch.stack(
+            (total_loss_t, ent_sum_t, lp_sum_t, lp_diff_abs_sum_t, lp_diff_max_t)
+        ).cpu().tolist()
+        total_loss_val, ent_sum, lp_sum, lp_diff_abs_sum, lp_diff_max = (float(x) for x in scalar_vec)
+        lp_diff_count = int(lp_diff_count_t.item())
 
         (
             raw_norm,
@@ -560,7 +589,7 @@ class RlvrTrainer:
 
         return {
             "policy_version": self.policy_version,
-            "loss": float(total_loss_t.item()),
+            "loss": total_loss_val,
             "optimizer_stepped": True,
             "skipped_update_reason": None,
             "n_rollouts_total": n_total,
@@ -589,7 +618,7 @@ class RlvrTrainer:
         rollouts: Sequence[RlvrRollout],
         advantages: Sequence[float],
         *,
-        microbatch_size: int | None = 2,
+        microbatch_size: int | None = 1,
         adv_tol: float = 1e-12,
     ) -> list[Tensor] | None:
         """Read-only backward pass returning CPU FP32 gradients (zero weight/optimizer mutation)."""
@@ -618,6 +647,7 @@ class RlvrTrainer:
                     self._set_gradient_checkpointing(mb_max_len > int(self.gc_threshold_tokens))
 
                 ids, attn, resp_mask = build_response_batch(mb_rollouts, self.pad_id, device)
+                attn_arg = None if len(mb_rollouts) == 1 else attn
                 flat_targets = torch.tensor(
                     [tok for r in mb_rollouts for tok in r.response_ids],
                     dtype=torch.long,
@@ -629,12 +659,12 @@ class RlvrTrainer:
                     coeff_list.extend([c_val] * len(rollouts[idx_i].response_ids))
 
                 if use_hidden_slice:
-                    out = self.model.model(input_ids=ids, attention_mask=attn, use_cache=False)
+                    out = self.model.model(input_ids=ids, attention_mask=attn_arg, use_cache=False)
                     hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
                     resp_hidden = hidden[:, :-1][resp_mask]
                     work_dtype = torch.float64 if resp_hidden.dtype == torch.float64 else torch.float32
                 else:
-                    logits = self.model(input_ids=ids, attention_mask=attn, use_cache=False).logits
+                    logits = self.model(input_ids=ids, attention_mask=attn_arg, use_cache=False).logits
                     resp_logits = logits[:, :-1][resp_mask]
                     work_dtype = torch.float64 if resp_logits.dtype == torch.float64 else torch.float32
 
@@ -693,7 +723,7 @@ class RlvrTrainer:
         brev_corr_advantages: Sequence[float],
         brev_len_advantages: Sequence[float],
         *,
-        microbatch_size: int | None = 2,
+        microbatch_size: int | None = 1,
         adv_tol: float = 1e-12,
     ) -> dict:
         """Read-only parameter-space probe for ||g_succ||, ||g_brev_corr||, ||g_brev_len|| & pairwise cosines.

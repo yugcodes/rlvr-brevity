@@ -510,7 +510,7 @@ def prepare_3domain_training_manifests(
 
 def _verify_code_task(args: tuple[int, str, str, bool]) -> tuple[int, dict]:
     idx, test_code, resp_text, trunc = args
-    return idx, verify_python_code_response(
+    ver = verify_python_code_response(
         test_code=test_code,
         response_text=resp_text,
         truncated=trunc,
@@ -518,6 +518,73 @@ def _verify_code_task(args: tuple[int, str, str, bool]) -> tuple[int, dict]:
         cpu_limit_seconds=3,
         mem_limit_mb=512,
     )
+    return idx, {
+        "domain_key": "coding_kodcode",
+        "correct": bool(ver["correct"]),
+        "reward": float(ver["reward"]),
+        "parser_status": str(ver.get("exec_status", ver.get("parser_status", ""))),
+        "extracted_answer": None,
+    }
+
+
+def _verify_math_task(args: tuple[int, str, str, bool, int]) -> tuple[int, dict]:
+    idx, gold, resp_text, trunc, timeout_s = args
+    ver = verify_response(
+        gold=gold,
+        response_text=resp_text,
+        truncated=trunc,
+        timeout_seconds=timeout_s,
+    )
+    return idx, {
+        "domain_key": "math_deepscaler",
+        "correct": bool(ver["correct"]),
+        "reward": float(ver["reward"]),
+        "parser_status": str(ver["parser_status"]),
+        "extracted_answer": ver.get("extracted_answer"),
+    }
+
+
+class MultiDomainVerifierPool:
+    """Persistent spawn-safe worker pool verifying Math-Verify and KodCode rollouts in parallel."""
+
+    def __init__(self, max_workers: int = 16):
+        self.max_workers = max(1, int(max_workers))
+        self._executor: concurrent.futures.ProcessPoolExecutor | None = (
+            concurrent.futures.ProcessPoolExecutor(
+                max_workers=self.max_workers,
+                mp_context=multiprocessing.get_context("spawn"),
+            )
+            if self.max_workers > 1
+            else None
+        )
+
+    def verify_batch(
+        self,
+        items: Sequence[dict],
+        response_texts: Sequence[str],
+        truncated_flags: Sequence[bool],
+        *,
+        math_timeout_seconds: int = 10,
+    ) -> list[dict]:
+        return verify_multi_domain_batch(
+            items,
+            response_texts,
+            truncated_flags,
+            coding_workers=self.max_workers,
+            math_timeout_seconds=math_timeout_seconds,
+            executor=self._executor,
+        )
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=False)
+            self._executor = None
+
+    def __enter__(self) -> "MultiDomainVerifierPool":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def verify_multi_domain_batch(
@@ -527,8 +594,13 @@ def verify_multi_domain_batch(
     *,
     coding_workers: int = 16,
     math_timeout_seconds: int = 10,
+    executor: concurrent.futures.ProcessPoolExecutor | None = None,
 ) -> list[dict]:
     """Verify a mixed-domain batch of rollouts (Math-Verify, KodCode sandbox, Countdown AST).
+
+    When ``executor`` is supplied (recommended via ``MultiDomainVerifierPool``), both Math-Verify
+    and KodCode sandbox tasks run concurrently on the persistent worker pool while lightweight
+    Countdown AST checks run inline on the main thread.
 
     Returns a list of result dicts aligned with ``items``, each containing at least:
     ``correct`` (bool), ``reward`` (float 0.0/1.0), ``parser_status`` (str),
@@ -539,68 +611,71 @@ def verify_multi_domain_batch(
         raise ValueError("items, response_texts, and truncated_flags must have equal length")
 
     results: list[dict | None] = [None] * n
+    math_tasks: list[tuple[int, str, str, bool, int]] = []
     code_tasks: list[tuple[int, str, str, bool]] = []
+    countdown_tasks: list[tuple[int, list[int], int, str, bool]] = []
 
     for i, (item, resp_text, trunc) in enumerate(zip(items, response_texts, truncated_flags, strict=True)):
         dom = str(item["domain_key"])
         if dom == "math_deepscaler":
-            ver = verify_response(
-                gold=str(item["answer"]),
-                response_text=resp_text,
-                truncated=bool(trunc),
-                timeout_seconds=math_timeout_seconds,
-            )
-            results[i] = {
-                "domain_key": dom,
-                "correct": bool(ver["correct"]),
-                "reward": float(ver["reward"]),
-                "parser_status": str(ver["parser_status"]),
-                "extracted_answer": ver.get("extracted_answer"),
-            }
+            math_tasks.append((i, str(item["answer"]), resp_text, bool(trunc), int(math_timeout_seconds)))
         elif dom == "logic_countdown":
-            ver = verify_countdown_response(
-                nums=[int(x) for x in item["nums"]],
-                target=int(item["target"]),
-                response_text=resp_text,
-                truncated=bool(trunc),
+            countdown_tasks.append(
+                (i, [int(x) for x in item["nums"]], int(item["target"]), resp_text, bool(trunc))
             )
-            results[i] = {
-                "domain_key": dom,
-                "correct": bool(ver["correct"]),
-                "reward": float(ver["reward"]),
-                "parser_status": str(ver["parser_status"]),
-                "extracted_answer": ver.get("extracted_answer"),
-            }
         elif dom == "coding_kodcode":
             code_tasks.append((i, str(item["test_code"]), resp_text, bool(trunc)))
         else:
             raise ValueError(f"Unsupported domain_key for RLVR verification: {dom!r}")
 
-    if code_tasks:
-        workers = min(int(coding_workers), len(code_tasks))
+    def _run_countdown_inline() -> None:
+        for idx, nums, target, resp_text, trunc in countdown_tasks:
+            ver = verify_countdown_response(
+                nums=nums,
+                target=target,
+                response_text=resp_text,
+                truncated=trunc,
+            )
+            results[idx] = {
+                "domain_key": "logic_countdown",
+                "correct": bool(ver["correct"]),
+                "reward": float(ver["reward"]),
+                "parser_status": str(ver["parser_status"]),
+                "extracted_answer": ver.get("extracted_answer"),
+            }
+
+    n_heavy = len(math_tasks) + len(code_tasks)
+    if n_heavy == 0:
+        _run_countdown_inline()
+    elif executor is not None:
+        # Submit both Math and Coding concurrently to the persistent worker pool, then run Countdown inline.
+        futures = [executor.submit(_verify_code_task, t) for t in code_tasks]
+        futures.extend(executor.submit(_verify_math_task, t) for t in math_tasks)
+        _run_countdown_inline()
+        for fut in futures:
+            idx, res = fut.result()
+            results[idx] = res
+    else:
+        workers = min(int(coding_workers), n_heavy)
         if workers <= 1:
-            for task in code_tasks:
-                idx, ver = _verify_code_task(task)
-                results[idx] = {
-                    "domain_key": "coding_kodcode",
-                    "correct": bool(ver["correct"]),
-                    "reward": float(ver["reward"]),
-                    "parser_status": str(ver.get("exec_status", ver.get("parser_status", ""))),
-                    "extracted_answer": None,
-                }
+            _run_countdown_inline()
+            for t in math_tasks:
+                idx, res = _verify_math_task(t)
+                results[idx] = res
+            for t in code_tasks:
+                idx, res = _verify_code_task(t)
+                results[idx] = res
         else:
             with concurrent.futures.ProcessPoolExecutor(
                 max_workers=workers,
                 mp_context=multiprocessing.get_context("spawn"),
             ) as ex:
-                for idx, ver in ex.map(_verify_code_task, code_tasks):
-                    results[idx] = {
-                        "domain_key": "coding_kodcode",
-                        "correct": bool(ver["correct"]),
-                        "reward": float(ver["reward"]),
-                        "parser_status": str(ver.get("exec_status", ver.get("parser_status", ""))),
-                        "extracted_answer": None,
-                    }
+                futures = [ex.submit(_verify_code_task, t) for t in code_tasks]
+                futures.extend(ex.submit(_verify_math_task, t) for t in math_tasks)
+                _run_countdown_inline()
+                for fut in futures:
+                    idx, res = fut.result()
+                    results[idx] = res
 
     assert all(r is not None for r in results)
     return [r for r in results if r is not None]

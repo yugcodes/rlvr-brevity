@@ -28,6 +28,87 @@ def _extract_single_sampled_logprobs(
     return tuple(out)
 
 
+def build_rollout_engine_kwargs(
+    *,
+    model: str,
+    revision: str | None = None,
+    max_model_len: int = 16384,
+    gpu_memory_utilization: float = 0.55,
+    max_num_seqs: int = 72,
+    max_num_batched_tokens: int | None = 16384,
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
+    logprobs_mode: str = "processed_logprobs",
+    attention_backend: str | None = None,
+    speculative_ngram_tokens: int = 0,
+    ngram_prompt_lookup_min: int = 2,
+    ngram_prompt_lookup_max: int = 4,
+    include_vllm_objects: bool = True,
+) -> dict:
+    """Build vLLM engine kwargs for strictly on-policy RLVR rollout generation."""
+    if int(max_num_seqs) <= 0:
+        raise ValueError(f"max_num_seqs must be positive, got {max_num_seqs}")
+    if int(speculative_ngram_tokens) < 0:
+        raise ValueError(
+            f"speculative_ngram_tokens must be non-negative, got {speculative_ngram_tokens}"
+        )
+
+    engine_kwargs: dict = dict(
+        model=model,
+        distributed_executor_backend="uni",
+        enable_sleep_mode=True,
+        dtype="bfloat16",
+        kv_cache_dtype="auto",
+        logprobs_mode=str(logprobs_mode),
+        generation_config="vllm",
+        enable_prefix_caching=bool(enable_prefix_caching),
+        enforce_eager=bool(enforce_eager),
+        tensor_parallel_size=1,
+        max_model_len=int(max_model_len),
+        gpu_memory_utilization=float(gpu_memory_utilization),
+        max_num_seqs=int(max_num_seqs),
+    )
+    if include_vllm_objects:
+        from vllm.config import WeightTransferConfig
+
+        engine_kwargs["weight_transfer_config"] = WeightTransferConfig(backend="ipc")
+    if revision is not None:
+        engine_kwargs["revision"] = revision
+    if max_num_batched_tokens is not None and int(max_num_batched_tokens) > 0:
+        engine_kwargs["max_num_batched_tokens"] = int(max_num_batched_tokens)
+    if int(speculative_ngram_tokens) > 0:
+        if int(ngram_prompt_lookup_min) <= 0:
+            raise ValueError(
+                f"ngram_prompt_lookup_min must be positive, got {ngram_prompt_lookup_min}"
+            )
+        if int(ngram_prompt_lookup_max) < int(ngram_prompt_lookup_min):
+            raise ValueError(
+                f"ngram_prompt_lookup_max ({ngram_prompt_lookup_max}) < "
+                f"ngram_prompt_lookup_min ({ngram_prompt_lookup_min})"
+            )
+        engine_kwargs["speculative_config"] = {
+            "method": "ngram",
+            "num_speculative_tokens": int(speculative_ngram_tokens),
+            "prompt_lookup_min": int(ngram_prompt_lookup_min),
+            "prompt_lookup_max": int(ngram_prompt_lookup_max),
+        }
+        # vLLM 0.18.1 requires synchronous scheduling with CPU ngram speculative decoding.
+        engine_kwargs["async_scheduling"] = False
+    backend_clean = (
+        str(attention_backend).strip()
+        if attention_backend is not None and str(attention_backend).strip().lower() not in ("", "auto", "none")
+        else None
+    )
+    if backend_clean is not None:
+        if include_vllm_objects:
+            from vllm.config import AttentionConfig
+
+            engine_kwargs["attention_config"] = AttentionConfig(backend=backend_clean)
+        else:
+            engine_kwargs["attention_backend"] = backend_clean
+    return engine_kwargs
+
+
 class RlvrRolloutEngine:
     """Colocated Ray vLLM actor with Level-2 sleep and CUDA IPC weight synchronization."""
 
@@ -37,17 +118,20 @@ class RlvrRolloutEngine:
         model: str,
         revision: str | None = None,
         max_model_len: int = 16384,
-        gpu_memory_utilization: float = 0.45,
-        max_num_seqs: int = 64,
-        max_num_batched_tokens: int | None = None,
+        gpu_memory_utilization: float = 0.55,
+        max_num_seqs: int = 72,
+        max_num_batched_tokens: int | None = 16384,
         enable_prefix_caching: bool = True,
         enforce_eager: bool = False,
         logprobs_mode: str = "processed_logprobs",
+        attention_backend: str | None = None,
+        speculative_ngram_tokens: int = 0,
+        ngram_prompt_lookup_min: int = 2,
+        ngram_prompt_lookup_max: int = 4,
         num_gpus: float = 0.25,
     ):
         import ray
         from vllm import LLM
-        from vllm.config import WeightTransferConfig
 
         class ColocatedRlvrLLM(LLM):
             def __repr__(self) -> str:
@@ -60,27 +144,22 @@ class RlvrRolloutEngine:
 
         self.ray = ray
         self.logprobs_mode = str(logprobs_mode)
-
-        engine_kwargs: dict = dict(
+        engine_kwargs = build_rollout_engine_kwargs(
             model=model,
-            distributed_executor_backend="uni",
-            weight_transfer_config=WeightTransferConfig(backend="ipc"),
-            enable_sleep_mode=True,
-            dtype="bfloat16",
-            kv_cache_dtype="auto",
+            revision=revision,
+            max_model_len=max_model_len,
+            gpu_memory_utilization=gpu_memory_utilization,
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+            enable_prefix_caching=enable_prefix_caching,
+            enforce_eager=enforce_eager,
             logprobs_mode=self.logprobs_mode,
-            generation_config="vllm",
-            enable_prefix_caching=bool(enable_prefix_caching),
-            enforce_eager=bool(enforce_eager),
-            tensor_parallel_size=1,
-            max_model_len=int(max_model_len),
-            gpu_memory_utilization=float(gpu_memory_utilization),
-            max_num_seqs=int(max_num_seqs),
+            attention_backend=attention_backend,
+            speculative_ngram_tokens=speculative_ngram_tokens,
+            ngram_prompt_lookup_min=ngram_prompt_lookup_min,
+            ngram_prompt_lookup_max=ngram_prompt_lookup_max,
+            include_vllm_objects=True,
         )
-        if revision is not None:
-            engine_kwargs["revision"] = revision
-        if max_num_batched_tokens is not None:
-            engine_kwargs["max_num_batched_tokens"] = int(max_num_batched_tokens)
 
         actor_cls = ray.remote(
             num_cpus=1,
@@ -107,10 +186,15 @@ class RlvrRolloutEngine:
 
     def wake_up_with_weights(self, model) -> None:
         """Wake sleeping rollout actor and transfer BF16 weights via CUDA IPC."""
+        import torch
         from vllm.distributed.weight_transfer.ipc_engine import (
             IPCTrainerSendWeightsArgs,
             IPCWeightTransferEngine,
         )
+
+        # Release PyTorch's cached backward activation slabs BEFORE waking vLLM's CuMemAllocator pool.
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         if self._sleep_level is None:
             self.ray.get(self.actor.sleep.remote(level=0))

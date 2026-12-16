@@ -30,6 +30,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+# NOTE: Do NOT set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True on the driver process —
+# cuMem expandable segments use pidfd_getfd for CUDA IPC weight sync, which fails inside standard
+# Docker containers without CAP_SYS_PTRACE. Instead, call torch.cuda.empty_cache() before waking vLLM.
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -53,10 +56,10 @@ from .rlvr_trainer import RlvrRollout, RlvrTrainer
 from .rollout_engine import RlvrRolloutEngine
 from .train_data import (
     TRAIN_DOMAINS,
+    MultiDomainVerifierPool,
     build_epoch_stream,
     load_jsonl,
     sha256_file,
-    verify_multi_domain_batch,
 )
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
@@ -154,6 +157,9 @@ def _summarize_domain_step(
     verifications: list[dict],
     think_infos: list[dict],
     group_size: int,
+    *,
+    cjk_flags: list[bool] | None = None,
+    rep4_vals: list[float] | None = None,
 ) -> dict:
     if not rollouts:
         return {}
@@ -163,8 +169,12 @@ def _summarize_domain_step(
     rewards = [float(v["reward"]) for v in verifications]
     truncs = [r.finish_reason == "length" for r in rollouts]
     end_thinks = [bool(t["has_end_think"]) for t in think_infos]
-    cjks = [bool(_CJK_RE.search(r.response_text)) for r in rollouts]
-    rep4s = [float(compute_repetition_rate(r.response_ids, n=4)) for r in rollouts]
+    cjks = cjk_flags if cjk_flags is not None else [bool(_CJK_RE.search(r.response_text)) for r in rollouts]
+    rep4s = (
+        rep4_vals
+        if rep4_vals is not None
+        else [float(compute_repetition_rate(r.response_ids, n=4)) for r in rollouts]
+    )
 
     by_grp: dict[int, list[int]] = collections.defaultdict(list)
     for r, v in zip(rollouts, verifications, strict=True):
@@ -324,14 +334,21 @@ def run_rlvr_training(args: argparse.Namespace) -> dict:
         enable_prefix_caching=True,
         enforce_eager=args.vllm_enforce_eager,
         logprobs_mode="processed_logprobs",
+        attention_backend=args.vllm_attention_backend,
+        speculative_ngram_tokens=args.speculative_ngram_tokens,
+        ngram_prompt_lookup_min=args.ngram_prompt_lookup_min,
+        ngram_prompt_lookup_max=args.ngram_prompt_lookup_max,
     )
 
     # If resumed from checkpoint, sync restored weights into vLLM immediately before first rollout
     if start_step > 0:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         rollout_engine.sync_weights(trainer.model, trainer.policy_version)
 
     nvml = StepNvmlSampler(enabled=(device.type == "cuda"))
     nvml.start()
+    verifier_pool = MultiDomainVerifierPool(max_workers=args.coding_workers)
     milestones = compute_milestone_steps(args.total_steps)
     epoch_cache: dict[int, list[dict]] = {}
     last_metrics: dict = {}
@@ -378,16 +395,15 @@ def run_rlvr_training(args: argparse.Namespace) -> dict:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-            # 2. Verify rollouts across Math, Coding (sandbox), and Countdown
+            # 2. Verify rollouts across Math, Coding (sandbox), and Countdown using persistent worker pool
             t_ver0 = time.perf_counter()
             flat_items = [batch_items[r.group_index] for r in rollouts]
             flat_texts = [r.response_text for r in rollouts]
             flat_truncs = [r.finish_reason == "length" for r in rollouts]
-            verifications = verify_multi_domain_batch(
+            verifications = verifier_pool.verify_batch(
                 flat_items,
                 flat_texts,
                 flat_truncs,
-                coding_workers=args.coding_workers,
                 math_timeout_seconds=args.math_timeout_seconds,
             )
             verify_s = time.perf_counter() - t_ver0
@@ -425,10 +441,16 @@ def run_rlvr_training(args: argparse.Namespace) -> dict:
                     all_adv_brev_len[flat_i] = adv_info["brev_len_advantages_scaled"][pos_in_g]
                     all_brev_bonus[flat_i] = adv_info["brev_bonuses"][pos_in_g]
 
-            # 3b. Optional read-only parameter-space component gradient probe (Step 0, every N steps, final step)
+            # 3b. Optional read-only parameter-space component gradient probe (Step 0, every N steps, final step).
+            # Skip automatically on non-brevity arms (lambda == 0.0) where g_brev_corr == g_brev_len == 0 identically.
             grad_probe: dict | None = None
+            has_brevity_arm = (
+                args.arm in ("arm3_rloo_brevity", "arm4_pkpo_brevity")
+                and float(args.brevity_lambda) > 0.0
+            )
             do_probe = (
-                args.grad_probe_every > 0
+                has_brevity_arm
+                and args.grad_probe_every > 0
                 and (
                     step == 0
                     or (step + 1) == args.total_steps
@@ -468,16 +490,18 @@ def run_rlvr_training(args: argparse.Namespace) -> dict:
                     f"(max_abs={train_out.get('vllm_pt_lp_max_abs')})"
                 )
 
-            # 5. Wake vLLM and sync updated BF16 weights via CUDA IPC
+            # 5. Release PyTorch cached activation slabs before waking vLLM & syncing BF16 weights via CUDA IPC
             t_ipc0 = time.perf_counter()
             if step + 1 < args.total_steps:
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
                 rollout_engine.sync_weights(trainer.model, trainer.policy_version)
             ipc_s = time.perf_counter() - t_ipc0
 
             step_wall_s = time.perf_counter() - t_step0
             nvml_stats = nvml.snapshot_and_reset()
 
-            # 6. Collect rich per-step & per-domain diagnostics
+            # 6. Collect rich per-step & per-domain diagnostics (compute CJK & rep4 once per rollout)
             think_infos = [
                 compute_mode_think_answer_tokens(
                     list(r.response_ids),
@@ -489,7 +513,16 @@ def run_rlvr_training(args: argparse.Namespace) -> dict:
                 )
                 for r in rollouts
             ]
-            overall_beh = _summarize_domain_step(rollouts, verifications, think_infos, g)
+            cjk_flags = [bool(_CJK_RE.search(r.response_text)) for r in rollouts]
+            rep4_vals = [float(compute_repetition_rate(r.response_ids, n=4)) for r in rollouts]
+            overall_beh = _summarize_domain_step(
+                rollouts,
+                verifications,
+                think_infos,
+                g,
+                cjk_flags=cjk_flags,
+                rep4_vals=rep4_vals,
+            )
 
             total_tok_adv_mass = sum(
                 abs(all_adv_total[i]) * len(rollouts[i].response_ids) for i in range(len(rollouts))
@@ -503,6 +536,8 @@ def run_rlvr_training(args: argparse.Namespace) -> dict:
                         [verifications[i] for i in d_idxs],
                         [think_infos[i] for i in d_idxs],
                         g,
+                        cjk_flags=[cjk_flags[i] for i in d_idxs],
+                        rep4_vals=[rep4_vals[i] for i in d_idxs],
                     )
                     d_gs = [gs for gs in group_stats if gs["domain_key"] == dom]
                     nd = len(d_idxs)
@@ -624,8 +659,8 @@ def run_rlvr_training(args: argparse.Namespace) -> dict:
                     "adv_brev_corr_scaled": round(all_adv_brev_corr[i], 6),
                     "adv_brev_len_scaled": round(all_adv_brev_len[i], 6),
                     "adv_total": round(all_adv_total[i], 6),
-                    "has_cjk": bool(_CJK_RE.search(r.response_text)),
-                    "rep4": round(float(compute_repetition_rate(r.response_ids, n=4)), 5),
+                    "has_cjk": cjk_flags[i],
+                    "rep4": round(rep4_vals[i], 5),
                 }
                 if args.save_rollout_text:
                     row_d["response_text"] = r.response_text
@@ -672,6 +707,7 @@ def run_rlvr_training(args: argparse.Namespace) -> dict:
                     save_optimizer_state=True,
                 )
     finally:
+        verifier_pool.close()
         nvml.close()
         rollout_engine.close()
 
@@ -711,15 +747,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.999)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
-    p.add_argument("--microbatch-size", type=int, default=2)
-    p.add_argument("--logit-chunk-size", type=int, default=512)
+    p.add_argument("--microbatch-size", type=int, default=1)
+    p.add_argument("--logit-chunk-size", type=int, default=2048)
     p.add_argument("--gradient-checkpointing", action="store_true")
-    p.add_argument("--gc-threshold-tokens", type=int, default=4096)
-    p.add_argument("--compile-loss", action="store_true")
+    p.add_argument("--gc-threshold-tokens", type=int, default=9216)
+    p.add_argument("--compile-loss", action="store_true", default=True)
+    p.add_argument("--no-compile-loss", action="store_false", dest="compile_loss")
     p.add_argument("--attn-implementation", type=str, default="sdpa")
-    p.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.45)
+    p.add_argument("--vllm-gpu-memory-utilization", type=float, default=0.55)
     p.add_argument("--vllm-max-num-seqs", type=int, default=72)
-    p.add_argument("--vllm-max-num-batched-tokens", type=int, default=None)
+    p.add_argument("--vllm-max-num-batched-tokens", type=int, default=16384)
+    p.add_argument("--vllm-attention-backend", type=str, default="FLASHINFER")
+    p.add_argument("--speculative-ngram-tokens", type=int, default=0)
+    p.add_argument("--ngram-prompt-lookup-min", type=int, default=2)
+    p.add_argument("--ngram-prompt-lookup-max", type=int, default=4)
     p.add_argument("--vllm-enforce-eager", action="store_true", default=False)
     p.add_argument("--no-vllm-enforce-eager", action="store_false", dest="vllm_enforce_eager")
     p.add_argument("--max-logprob-mae", type=float, default=0.05)

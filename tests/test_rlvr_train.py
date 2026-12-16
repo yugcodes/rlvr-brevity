@@ -22,13 +22,16 @@ from rlvr.advantages import (
     decompose_brevity_advantages,
 )
 from rlvr.rlvr_trainer import RlvrRollout, RlvrTrainer, build_response_batch
+from rlvr.rollout_engine import build_rollout_engine_kwargs
 from rlvr.train import (
     atomic_truncate_jsonl_before_step,
+    build_arg_parser,
     compute_milestone_steps,
     get_batch_for_step,
     make_step_rollout_seeds,
 )
 from rlvr.train_data import (
+    MultiDomainVerifierPool,
     build_epoch_stream,
     interleave_equal_domains,
     verify_multi_domain_batch,
@@ -503,6 +506,130 @@ class TestRlvrDataAndOrchestration(unittest.TestCase):
         )
         self.assertEqual([v["correct"] for v in vers], [True, True, True, False])
         self.assertEqual([v["reward"] for v in vers], [1.0, 1.0, 1.0, 0.0])
+
+    def test_persistent_verifier_pool_math_code_countdown(self) -> None:
+        items = [
+            {"domain_key": "math_deepscaler", "answer": "42"},
+            {"domain_key": "logic_countdown", "nums": [2, 3, 5, 7], "target": 24},
+            {
+                "domain_key": "coding_kodcode",
+                "test_code": "from solution import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+            },
+        ]
+        responses = [
+            "Reasoning...\n</think>\n\\boxed{42}",
+            "Let's check: (5 - 2) * 7 + 3 = 24.\n</think>\n\\boxed{(5 - 2) * 7 + 3}",
+            "Done.\n</think>\n```python\ndef add(a, b):\n    return a + b\n```",
+        ]
+        with MultiDomainVerifierPool(max_workers=2) as pool:
+            for _ in range(2):
+                vers = pool.verify_batch(items, responses, [False, False, False])
+                self.assertEqual([v["correct"] for v in vers], [True, True, True])
+                self.assertEqual([v["reward"] for v in vers], [1.0, 1.0, 1.0])
+
+    def test_gpu_scalar_vllm_lp_mae_and_nonfinite_guard(self) -> None:
+        torch.manual_seed(17)
+        model = _ToyCausalLM(vocab=32, dim=16, tied=False)
+        trainer = RlvrTrainer(
+            model,
+            pad_id=0,
+            learning_rate=1e-3,
+            sampling_temperature=0.80,
+            length_norm_constant=16.0,
+            logit_chunk_size=3,
+            compile_loss=False,
+        )
+        # Compute exact PyTorch T=0.80 logprobs on r0, perturb by +0.02, and attach a NaN rollout to verify isolation.
+        r_base = _make_toy_rollouts(policy_version=0)
+        with torch.no_grad():
+            ids, attn, resp_mask = build_response_batch([r_base[0]], 0, torch.device("cpu"))
+            logits = model(input_ids=ids, attention_mask=None).logits[:, :-1][resp_mask]
+            lp = F.log_softmax(logits.float() / 0.80, dim=-1)
+            tgt = torch.tensor(r_base[0].response_ids, dtype=torch.long)
+            exact_lp = lp.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).tolist()
+
+        r0 = RlvrRollout(**{**r_base[0].__dict__, "vllm_logprobs": tuple(x + 0.02 for x in exact_lp)})
+        r1 = RlvrRollout(
+            **{
+                **r_base[1].__dict__,
+                "vllm_logprobs": tuple(float("nan") for _ in r_base[1].response_ids),
+            }
+        )
+        out = trainer.step_rlvr([r0, r1], [1.0, -1.0], microbatch_size=1)
+        self.assertEqual(out["vllm_pt_lp_tokens"], len(r0.response_ids))
+        self.assertAlmostEqual(out["vllm_pt_lp_mae"], 0.02, places=5)
+        self.assertAlmostEqual(out["vllm_pt_lp_max_abs"], 0.02, places=5)
+
+    def test_rollout_engine_kwargs_ngram_and_attention_backend(self) -> None:
+        kw0 = build_rollout_engine_kwargs(
+            model="dummy",
+            attention_backend="FLASHINFER",
+            speculative_ngram_tokens=0,
+            include_vllm_objects=False,
+        )
+        self.assertEqual(kw0["gpu_memory_utilization"], 0.55)
+        self.assertEqual(kw0["max_num_batched_tokens"], 16384)
+        self.assertEqual(kw0["attention_backend"], "FLASHINFER")
+        self.assertNotIn("speculative_config", kw0)
+
+        kw3 = build_rollout_engine_kwargs(
+            model="dummy",
+            attention_backend="auto",
+            speculative_ngram_tokens=3,
+            ngram_prompt_lookup_min=2,
+            ngram_prompt_lookup_max=4,
+            include_vllm_objects=False,
+        )
+        self.assertNotIn("attention_backend", kw3)
+        self.assertEqual(kw3["speculative_config"]["method"], "ngram")
+        self.assertEqual(kw3["speculative_config"]["num_speculative_tokens"], 3)
+        self.assertFalse(kw3["async_scheduling"])
+
+        with self.assertRaises(ValueError):
+            build_rollout_engine_kwargs(
+                model="dummy",
+                speculative_ngram_tokens=3,
+                ngram_prompt_lookup_min=5,
+                ngram_prompt_lookup_max=3,
+                include_vllm_objects=False,
+            )
+
+    def test_train_arg_parser_pro6000_defaults(self) -> None:
+        p = build_arg_parser()
+        args = p.parse_args(
+            [
+                "--arm",
+                "arm4_pkpo_brevity",
+                "--model-path",
+                "/tmp/m",
+                "--manifest-path",
+                "/tmp/man.jsonl",
+                "--output-dir",
+                "/tmp/out",
+            ]
+        )
+        self.assertEqual(args.microbatch_size, 1)
+        self.assertEqual(args.logit_chunk_size, 2048)
+        self.assertEqual(args.gc_threshold_tokens, 9216)
+        self.assertTrue(args.compile_loss)
+        self.assertEqual(args.vllm_gpu_memory_utilization, 0.55)
+        self.assertEqual(args.vllm_max_num_batched_tokens, 16384)
+        self.assertEqual(args.vllm_attention_backend, "FLASHINFER")
+        self.assertEqual(args.speculative_ngram_tokens, 0)
+        args_no = p.parse_args(
+            [
+                "--arm",
+                "arm1_rloo",
+                "--model-path",
+                "/tmp/m",
+                "--manifest-path",
+                "/tmp/man.jsonl",
+                "--output-dir",
+                "/tmp/out",
+                "--no-compile-loss",
+            ]
+        )
+        self.assertFalse(args_no.compile_loss)
 
 
 if __name__ == "__main__":
