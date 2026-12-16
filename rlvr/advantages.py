@@ -137,3 +137,195 @@ def summarize_advantage_vector(advs: Sequence[float], tol: float = 1e-12) -> dic
         "neg_frac": neg / n,
         "zero_frac": zero / n,
     }
+
+
+RLVR_ARMS: tuple[str, ...] = (
+    "arm1_rloo",
+    "arm2_pkpo",
+    "arm3_rloo_brevity",
+    "arm4_pkpo_brevity",
+)
+
+
+def compute_brevity_bonuses(
+    rewards: Sequence[float | int | bool],
+    lengths: Sequence[int],
+    max_length: int,
+) -> list[float]:
+    """Bounded, decreasing correct-only brevity bonus: b_i = r_i * (1 - clip(L_i / L_max, 0, 1)).
+
+    Incorrect rollouts always receive 0.0 (zero length penalty on wrong responses).
+    Correct rollouts receive a bounded bonus in [0.0, 1.0].
+    """
+    rs = _validate_binary_rewards(rewards)
+    if len(lengths) != len(rs):
+        raise ValueError(f"lengths ({len(lengths)}) must match rewards ({len(rs)})")
+    if int(max_length) <= 0:
+        raise ValueError(f"max_length must be positive, got {max_length}")
+    denom = float(max_length)
+    out: list[float] = []
+    for r, length in zip(rs, lengths, strict=True):
+        if int(length) < 0:
+            raise ValueError(f"response length must be non-negative, got {length}")
+        if r == 0:
+            out.append(0.0)
+        else:
+            frac = min(max(float(length) / denom, 0.0), 1.0)
+            out.append(1.0 - frac)
+    return out
+
+
+def compute_brevity_advantages(
+    rewards: Sequence[float | int | bool],
+    lengths: Sequence[int],
+    max_length: int,
+) -> list[float]:
+    """Exact unbiased zero-sum Leave-One-Out brevity advantages.
+
+    A_i^{brev} = b_i - mean_{j != i}(b_j), where b_i = r_i * (1 - clip(L_i / L_max, 0, 1)).
+    Strictly unbiased for nabla_theta E[r(y) f(L_y)] and strictly zero-sum across the group.
+    """
+    bonuses = compute_brevity_bonuses(rewards, lengths, max_length)
+    g = len(bonuses)
+    total = sum(bonuses)
+    sib_denom = float(g - 1)
+    return [b - (total - b) / sib_denom for b in bonuses]
+
+
+def decompose_brevity_advantages(
+    rewards: Sequence[float | int | bool],
+    lengths: Sequence[int],
+    max_length: int,
+) -> dict:
+    """Exact algebraic 2-term decomposition of unconditional LOO brevity advantages:
+
+        A_i^{brev} = A_i^{brev,corr} + A_i^{brev,len}
+    where:
+      - Term 1 (hidden RLOO correctness):  A_i^{brev,corr} = f_bar_c * A_i^{RLOO}
+      - Term 2 (pure within-correct len):  A_i^{brev,len}  = (G / (G - 1)) * r_i * (f_i - f_bar_c)
+      - f_bar_c = mean of f_i over correct rollouts (0.0 when c == 0).
+
+    Both terms are individually strictly zero-sum and sum identically to A_i^{brev}.
+    """
+    rs = _validate_binary_rewards(rewards)
+    bonuses = compute_brevity_bonuses(rs, lengths, max_length)
+    g = len(rs)
+    c = sum(rs)
+    if c == 0:
+        zeros = [0.0] * g
+        return {
+            "mean_correct_bonus": 0.0,
+            "brev_corr_advantages": zeros,
+            "brev_len_advantages": list(zeros),
+        }
+    f_bar_c = sum(b for r, b in zip(rs, bonuses, strict=True) if r == 1) / float(c)
+    rloo = compute_rloo_advantages(rs)
+    brev_corr = [f_bar_c * a_r for a_r in rloo]
+    scale = float(g) / float(g - 1)
+    brev_len = [scale * (b - f_bar_c) if r == 1 else 0.0 for r, b in zip(rs, bonuses, strict=True)]
+    return {
+        "mean_correct_bonus": f_bar_c,
+        "brev_corr_advantages": brev_corr,
+        "brev_len_advantages": brev_len,
+    }
+
+
+def compute_rlvr_group_advantages(
+    rewards: Sequence[float | int | bool],
+    lengths: Sequence[int],
+    *,
+    arm: str,
+    max_length: int,
+    pkpo_k: int = 4,
+    brevity_lambda: float = 0.0,
+    tol: float = 1e-12,
+) -> dict:
+    """Compute exact per-rollout RLVR advantages for one of the four frozen factorial arms.
+
+    Unified objective:
+        J_{k, lambda}(theta) = E_x[ 1 - (1 - p_theta(x))^k + lambda * E_y[r(y) * f(L_y)] ]
+    with exact zero-sum LOO estimators:
+        A_i = A_i^{succ}(k) + lambda * A_i^{brev}
+            = A_i^{succ}(k) + lambda * (A_i^{brev,corr} + A_i^{brev,len})
+
+    Arms:
+      - ``arm1_rloo``: k = 1, lambda = 0
+      - ``arm2_pkpo``: k = pkpo_k (default 4), lambda = 0
+      - ``arm3_rloo_brevity``: k = 1, lambda = brevity_lambda (> 0)
+      - ``arm4_pkpo_brevity``: k = pkpo_k (default 4), lambda = brevity_lambda (> 0)
+    """
+    if arm not in RLVR_ARMS:
+        raise ValueError(f"Unsupported RLVR arm {arm!r}. Expected one of {RLVR_ARMS}")
+    rs = _validate_binary_rewards(rewards)
+    g = len(rs)
+    if len(lengths) != g:
+        raise ValueError(f"lengths ({len(lengths)}) must match rewards ({g})")
+
+    use_pkpo = arm in ("arm2_pkpo", "arm4_pkpo_brevity")
+    use_brevity = arm in ("arm3_rloo_brevity", "arm4_pkpo_brevity")
+    lam = float(brevity_lambda)
+    if use_brevity and lam <= 0.0:
+        raise ValueError(f"arm={arm!r} requires brevity_lambda > 0, got {lam}")
+    if not use_brevity and abs(lam) > tol:
+        raise ValueError(f"arm={arm!r} must have brevity_lambda == 0.0, got {lam}")
+
+    eff_k = int(pkpo_k) if use_pkpo else 1
+    if eff_k == 1:
+        succ_advs = compute_rloo_advantages(rs)
+    else:
+        succ_advs = compute_zerosum_pkpo_advantages(rs, k=eff_k)
+
+    brev_bonuses = compute_brevity_bonuses(rs, lengths, max_length)
+    raw_brev_advs = compute_brevity_advantages(rs, lengths, max_length)
+    decomp = decompose_brevity_advantages(rs, lengths, max_length)
+    raw_brev_corr = decomp["brev_corr_advantages"]
+    raw_brev_len = decomp["brev_len_advantages"]
+
+    scaled_brev_advs = [lam * a for a in raw_brev_advs] if use_brevity else [0.0] * g
+    scaled_brev_corr = [lam * a for a in raw_brev_corr] if use_brevity else [0.0] * g
+    scaled_brev_len = [lam * a for a in raw_brev_len] if use_brevity else [0.0] * g
+    total_advs = [s + b for s, b in zip(succ_advs, scaled_brev_advs, strict=True)]
+
+    c = sum(rs)
+    n_correct_neg = sum(1 for r, a in zip(rs, total_advs, strict=True) if r == 1 and a < -tol)
+    frac_correct_neg = (n_correct_neg / float(c)) if c > 0 else None
+
+    rms_succ = math.sqrt(sum(a * a for a in succ_advs) / g)
+    rms_brev_raw = math.sqrt(sum(a * a for a in raw_brev_advs) / g)
+    rms_brev_scaled = math.sqrt(sum(a * a for a in scaled_brev_advs) / g)
+    rms_brev_corr_scaled = math.sqrt(sum(a * a for a in scaled_brev_corr) / g)
+    rms_brev_len_scaled = math.sqrt(sum(a * a for a in scaled_brev_len) / g)
+    rms_total = math.sqrt(sum(a * a for a in total_advs) / g)
+    brev_to_succ_ratio = (
+        (rms_brev_scaled / rms_succ)
+        if rms_succ > tol
+        else (float("inf") if rms_brev_scaled > tol else 0.0)
+    )
+
+    return {
+        "arm": arm,
+        "effective_k": eff_k,
+        "brevity_lambda": lam if use_brevity else 0.0,
+        "group_size": g,
+        "group_correct": c,
+        "mean_correct_bonus": decomp["mean_correct_bonus"],
+        "succ_advantages": succ_advs,
+        "brev_bonuses": brev_bonuses,
+        "brev_advantages_raw": raw_brev_advs,
+        "brev_advantages_scaled": scaled_brev_advs,
+        "brev_corr_advantages_scaled": scaled_brev_corr,
+        "brev_len_advantages_scaled": scaled_brev_len,
+        "total_advantages": total_advs,
+        "rms_succ": rms_succ,
+        "rms_brev_raw": rms_brev_raw,
+        "rms_brev_scaled": rms_brev_scaled,
+        "rms_brev_corr_scaled": rms_brev_corr_scaled,
+        "rms_brev_len_scaled": rms_brev_len_scaled,
+        "rms_total": rms_total,
+        "brev_to_succ_rms_ratio": brev_to_succ_ratio,
+        "n_correct_neg_total_adv": n_correct_neg,
+        "frac_correct_neg_total_adv": frac_correct_neg,
+        "informative_succ": any(abs(a) > tol for a in succ_advs),
+        "informative_brev": any(abs(a) > tol for a in scaled_brev_advs),
+        "informative_total": any(abs(a) > tol for a in total_advs),
+    }

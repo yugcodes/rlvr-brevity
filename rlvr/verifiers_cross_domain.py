@@ -17,6 +17,7 @@ import json
 import os
 import re
 import resource
+import signal
 import statistics
 import subprocess
 import sys
@@ -259,19 +260,21 @@ def run_isolated_python_tests(
             "HOME": tmpdir,
             "TMPDIR": tmpdir,
         }
+        proc = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [sys.executable, "-I", "-B", str(runner)],
                 cwd=tmpdir,
                 env=clean_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=float(timeout_seconds),
+                start_new_session=True,
                 preexec_fn=_make_rlimit_preexec(cpu_limit_seconds, mem_limit_mb),
             )
+            stdout_txt, stderr_txt = proc.communicate(timeout=float(timeout_seconds))
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            if proc.returncode == 0 and "OK:" in proc.stdout:
+            if proc.returncode == 0 and "OK:" in stdout_txt:
                 return {
                     "passed": True,
                     "status": "passed",
@@ -279,7 +282,7 @@ def run_isolated_python_tests(
                     "error_type": None,
                     "stderr_preview": "",
                 }
-            stderr = (proc.stderr or proc.stdout or "").strip()
+            stderr = (stderr_txt or stdout_txt or "").strip()
             err_lines = [l.strip() for l in stderr.splitlines() if l.strip()]
             last_line = err_lines[-1] if err_lines else f"exit_{proc.returncode}"
             if "MemoryError" in stderr:
@@ -311,6 +314,15 @@ def run_isolated_python_tests(
                 "stderr_preview": last_line[:240],
             }
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return {
                 "passed": False,
