@@ -1,0 +1,29 @@
+{
+  "microscope_v2": {
+    "path": "outputs/rlvr/microscope/frozen_math_bank_v2/frozen_bank_v2.jsonl",
+    "sha256": "39105f89804f9f01ed90894d9c10d83cc925ad337914ab5bf8d0c96278563130",
+    "n_problems": 73,
+    "k_samples": 16
+  },
+  "physics_ood_160": {
+    "path": "outputs/rlvr/phase4/manifests/physics_ood_160.jsonl",
+    "sha256": "bbf5436345bd63134e1312cf5057a4f9272b980182672cbfa61f396ffe6c8050",
+    "n_problems": 160,
+    "group_size": 8
+  },
+  "fresh_countdown_96": {
+    "path": "outputs/rlvr/phase4/manifests/fresh_countdown_96.jsonl",
+    "sha256": "1129fd4ed1a128da8c1e538e98e58e998b833ac1f67152eef52454045b4b3ea4",
+    "n_problems": 96,
+    "n_4nums": 64,
+    "n_3nums": 32,
+    "group_size": 16
+  },
+  "math500_500": {
+    "path": "outputs/rlvr/phase4/manifests/math500_500.jsonl",
+    "sha256": "06aad0873cb7419d274551b474b78281ad2f6f37287a81fca74369f2b7b8eb48",
+    "n_problems": 500,
+    "group_size": 4,
+    "overlap_vs_prior_manifests": 0
+  }
+}
