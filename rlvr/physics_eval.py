@@ -19,8 +19,11 @@ Grader Contract (validated strictly on synthetic unit tests before any model run
        without a unit inside \\boxed{}, numeric comparison runs in gold's stated unit (recorded
        with pred_unit_omitted=True for auditability).
      - If gold is dimensionless and prediction attaches a physical unit, reject as wrong_dimensions.
-  3. Numerical tolerance: uses explicit benchmark error tolerance when provided (converted to SI),
-     otherwise rel_tol=1e-2 (1% physics rounding tolerance) with abs_tol=1e-9.
+  3. Numerical tolerance (physics_grader_v1.1): uses explicit benchmark error tolerance when
+     provided (in gold's stated unit), otherwise pure relative tolerance rel_tol=1e-2 (1% physics
+     rounding tolerance referenced to |gold|) for all non-zero quantities. An absolute tolerance
+     floor (zero_abs_tol=1e-12 in gold's unit) is applied ONLY when gold == 0 (never post-SI to
+     non-zero quantities, preventing 1e-9 floors from swamping pF/nm/nC/eV/fm scales).
   4. Multi-quantity handling: comma/semicolon-separated tuple answers verified element-wise in order;
      arity mismatch is rejected.
   5. Symbolic equivalence: normalized LaTeX verified via math_verify + SymPy fallback under timeout.
@@ -38,7 +41,7 @@ from typing import Any
 
 from rlvr.verifier import _VerifierTimeout, _alarm_timeout, extract_answer_diagnostics
 
-PHYSICS_GRADER_VERSION = "physics_grader_v1.0"
+PHYSICS_GRADER_VERSION = "physics_grader_v1.1"
 
 UGPHYSICS_TOPICS: tuple[str, ...] = (
     "AtomicPhysics",
@@ -680,13 +683,44 @@ def _verify_symbolic_pair(gold_expr: str, pred_expr: str, timeout_seconds: int =
     return False, "symbolic_mismatch"
 
 
+def _numeric_close(
+    gold_val: float,
+    pred_val: float,
+    *,
+    abs_error: float | None = None,
+    rel_tol: float = 1e-2,
+    zero_abs_tol: float = 1e-12,
+) -> bool:
+    """Scale-invariant numerical comparison for physics quantities (physics_grader_v1.1).
+
+    - Never applies a fixed SI absolute tolerance floor to non-zero quantities.
+    - When explicit ``abs_error`` (in the comparison unit) is provided, checks
+      ``|gold - pred| <= abs_error`` (with only a 1e-9 relative IEEE-754 guard).
+    - Otherwise, for ``gold_val != 0``, checks pure relative tolerance
+      ``|gold - pred| <= rel_tol * |gold_val|``.
+    - Only when ``gold_val == 0`` applies ``|pred_val| <= zero_abs_tol``.
+    """
+    if not (math.isfinite(gold_val) and math.isfinite(pred_val)):
+        return False
+    diff = abs(gold_val - pred_val)
+    if abs_error is not None:
+        if not (math.isfinite(abs_error) and abs_error >= 0.0):
+            return False
+        eps = 1e-9 * abs_error + 1e-15 * max(abs(gold_val), abs(pred_val))
+        return diff <= abs_error + eps
+    if gold_val == 0.0:
+        return diff <= zero_abs_tol
+    tol = rel_tol * abs(gold_val)
+    return diff <= tol * (1.0 + 1e-9)
+
+
 def _grade_single_quantity(
     gold_expr: str,
     pred_expr: str,
     gold_unit_meta: str | None = None,
     abs_error_meta: float | None = None,
     rel_tol: float = 1e-2,
-    abs_tol: float = 1e-9,
+    zero_abs_tol: float = 1e-12,
     timeout_seconds: int = 8,
 ) -> dict[str, Any]:
     """Grade one scalar/symbolic physics quantity with strict dimensional enforcement."""
@@ -709,8 +743,9 @@ def _grade_single_quantity(
             p_si = (p_val + 273.15) if p_is_c else (p_val * p_parsed[0] if p_parsed else None)
             if g_is_c and not p_unit:
                 # Prediction omitted °C; compare directly in °C
-                tol = abs_error_meta if abs_error_meta is not None else max(abs_tol, rel_tol * max(abs(g_val), abs(p_val)))
-                ok = abs(g_val - p_val) <= tol
+                ok = _numeric_close(
+                    g_val, p_val, abs_error=abs_error_meta, rel_tol=rel_tol, zero_abs_tol=zero_abs_tol
+                )
                 return {
                     "correct": ok,
                     "status": "graded_numeric_unit_omitted",
@@ -718,14 +753,30 @@ def _grade_single_quantity(
                     "gold_unit": g_unit,
                     "pred_unit": p_unit,
                 }
+            if g_is_c and p_is_c:
+                ok = _numeric_close(
+                    g_val, p_val, abs_error=abs_error_meta, rel_tol=rel_tol, zero_abs_tol=zero_abs_tol
+                )
+                return {
+                    "correct": ok,
+                    "status": "graded_numeric_si_temp",
+                    "pred_unit_omitted": False,
+                    "gold_unit": g_unit,
+                    "pred_unit": p_unit,
+                }
             g_dim = (0, 0, 0, 0, 1, 0, 0) if g_is_c else (g_parsed[1] if g_parsed else None)
             p_dim = (0, 0, 0, 0, 1, 0, 0) if p_is_c else (p_parsed[1] if p_parsed else None)
             if g_dim != p_dim or g_si is None or p_si is None:
                 return {"correct": False, "status": "wrong_dimensions", "gold_unit": g_unit, "pred_unit": p_unit}
-            tol = abs_error_meta if abs_error_meta is not None else max(abs_tol, rel_tol * max(abs(g_si), abs(p_si)))
-            return {"correct": abs(g_si - p_si) <= tol, "status": "graded_numeric_si_temp", "gold_unit": g_unit, "pred_unit": p_unit}
+            err_k = (
+                abs_error_meta
+                if (abs_error_meta is not None and g_is_c)
+                else (abs_error_meta * g_parsed[0] if (abs_error_meta is not None and g_parsed is not None) else None)
+            )
+            ok = _numeric_close(g_si, p_si, abs_error=err_k, rel_tol=rel_tol, zero_abs_tol=zero_abs_tol)
+            return {"correct": ok, "status": "graded_numeric_si_temp", "gold_unit": g_unit, "pred_unit": p_unit}
 
-        # Case A: Both carry recognized units -> enforce exact dimensions + SI conversion
+        # Case A: Both carry recognized units -> enforce exact dimensions & compare in gold's unit
         if g_parsed is not None and p_parsed is not None:
             g_scale, g_dim = g_parsed
             p_scale, p_dim = p_parsed
@@ -736,11 +787,15 @@ def _grade_single_quantity(
                     "gold_unit": g_unit,
                     "pred_unit": p_unit,
                 }
-            g_si = g_val * g_scale
-            p_si = p_val * p_scale
-            err_si = (abs_error_meta * g_scale) if abs_error_meta is not None else None
-            tol = max(abs_tol, err_si) if err_si is not None else max(abs_tol, rel_tol * max(abs(g_si), abs(p_si)))
-            ok = abs(g_si - p_si) <= tol
+            # Convert prediction into gold's stated unit so zero_abs_tol and abs_error_meta stay scale-exact
+            p_in_gold = p_val * (p_scale / g_scale)
+            ok = _numeric_close(
+                g_val,
+                p_in_gold,
+                abs_error=abs_error_meta,
+                rel_tol=rel_tol,
+                zero_abs_tol=zero_abs_tol,
+            )
             return {
                 "correct": ok,
                 "status": "graded_numeric_si",
@@ -760,8 +815,9 @@ def _grade_single_quantity(
 
         # Case C: Gold has unit, prediction omitted unit -> compare numerically in gold's stated unit
         if g_unit and not p_unit:
-            tol = max(abs_tol, abs_error_meta) if abs_error_meta is not None else max(abs_tol, rel_tol * max(abs(g_val), abs(p_val)))
-            ok = abs(g_val - p_val) <= tol
+            ok = _numeric_close(
+                g_val, p_val, abs_error=abs_error_meta, rel_tol=rel_tol, zero_abs_tol=zero_abs_tol
+            )
             return {
                 "correct": ok,
                 "status": "graded_numeric_unit_omitted",
@@ -772,8 +828,9 @@ def _grade_single_quantity(
 
         # Case D: Both dimensionless (or dimensionless unit like %, rad/deg vs scalar)
         if not g_unit and not p_unit:
-            tol = max(abs_tol, abs_error_meta) if abs_error_meta is not None else max(abs_tol, rel_tol * max(abs(g_val), abs(p_val)))
-            ok = abs(g_val - p_val) <= tol
+            ok = _numeric_close(
+                g_val, p_val, abs_error=abs_error_meta, rel_tol=rel_tol, zero_abs_tol=zero_abs_tol
+            )
             return {
                 "correct": ok,
                 "status": "graded_numeric_dimensionless",
@@ -785,8 +842,9 @@ def _grade_single_quantity(
         # Case E: Gold is dimensionless scalar, prediction is dimensionless unit (e.g., 50% vs 0.5)
         if not g_unit and p_parsed is not None and p_parsed[1] == DIM_ZERO:
             p_si = p_val * p_parsed[0]
-            tol = max(abs_tol, abs_error_meta) if abs_error_meta is not None else max(abs_tol, rel_tol * max(abs(g_val), abs(p_si)))
-            ok = abs(g_val - p_si) <= tol
+            ok = _numeric_close(
+                g_val, p_si, abs_error=abs_error_meta, rel_tol=rel_tol, zero_abs_tol=zero_abs_tol
+            )
             return {"correct": ok, "status": "graded_numeric_dimless_unit", "gold_unit": "", "pred_unit": p_unit}
 
     # Symbolic path (expressions like \frac{1}{2} m v^2)

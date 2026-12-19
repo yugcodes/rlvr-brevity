@@ -135,6 +135,47 @@ def test_physics_numerical_tolerances_and_unit_omission():
     bad_rel = verify_physics_response(gold="100", gold_unit="K", response_text=r"$\boxed{102.0 \mathrm{K}}$", truncated=False)
     assert ok_rel["correct"] is True
     assert bad_rel["correct"] is False
+    assert ok_rel["grader_version"] == "physics_grader_v1.1"
+
+
+def test_physics_small_si_scale_invariance_and_zero_gold_regression():
+    """Regression suite for physics_grader_v1.1: no 1e-9 SI floor swamping small scales."""
+    # Exact reported failure cases MUST be strictly rejected:
+    assert verify_physics_response(gold=r"1 \mathrm{pF}", response_text=r"$\boxed{900 \mathrm{pF}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"1 \mathrm{nm}", response_text=r"$\boxed{1.8 \mathrm{nm}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"1 \mathrm{nC}", response_text=r"$\boxed{1.9 \mathrm{nC}}$", truncated=False)["correct"] is False
+
+    # Cross-unit small-scale rejections and boundary passes (1% relative tol):
+    assert verify_physics_response(gold=r"1 \mathrm{pF}", response_text=r"$\boxed{1.005 \mathrm{pF}}$", truncated=False)["correct"] is True
+    assert verify_physics_response(gold=r"1 \mathrm{pF}", response_text=r"$\boxed{0.001 \mathrm{nF}}$", truncated=False)["correct"] is True
+    assert verify_physics_response(gold=r"1 \mathrm{pF}", response_text=r"$\boxed{1.02 \mathrm{pF}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"1 \mathrm{nm}", response_text=r"$\boxed{10 \mathrm{\AA}}$", truncated=False)["correct"] is True
+    assert verify_physics_response(gold=r"1 \mathrm{nm}", response_text=r"$\boxed{1.02 \mathrm{nm}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"1 \mathrm{eV}", response_text=r"$\boxed{10 \mathrm{eV}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"1 \mathrm{eV}", response_text=r"$\boxed{1.6 \times 10^{-10} \mathrm{J}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"1 \mathrm{fm}", response_text=r"$\boxed{1.5 \mathrm{fm}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"1 \mathrm{fm}", response_text=r"$\boxed{1.008 \mathrm{fm}}$", truncated=False)["correct"] is True
+
+    # Explicit small benchmark abs_error on nano/pico scales MUST NOT be inflated to 1e-9 SI:
+    assert verify_physics_response(gold="1", gold_unit="nm", abs_error=0.05, response_text=r"$\boxed{1.04 \mathrm{nm}}$", truncated=False)["correct"] is True
+    assert verify_physics_response(gold="1", gold_unit="nm", abs_error=0.05, response_text=r"$\boxed{1.06 \mathrm{nm}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold="1", gold_unit="pF", abs_error=0.02, response_text=r"$\boxed{1.05 \mathrm{pF}}$", truncated=False)["correct"] is False
+
+    # Tiny dimensionless scientific-notation values MUST NOT be swamped by an abs floor:
+    assert verify_physics_response(gold=r"1 \times 10^{-12}", response_text=r"$\boxed{9 \times 10^{-10}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"1 \times 10^{-12}", response_text=r"$\boxed{1.005 \times 10^{-12}}$", truncated=False)["correct"] is True
+    assert verify_physics_response(gold=r"1 \times 10^{-12}", response_text=r"$\boxed{1.02 \times 10^{-12}}$", truncated=False)["correct"] is False
+
+    # Exact zero gold (including small-scale unit 0 pF vs 1 pF):
+    assert verify_physics_response(gold="0", response_text=r"$\boxed{0}$", truncated=False)["correct"] is True
+    assert verify_physics_response(gold="0", response_text=r"$\boxed{0.01}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"0 \mathrm{pF}", response_text=r"$\boxed{0 \mathrm{nF}}$", truncated=False)["correct"] is True
+    assert verify_physics_response(gold=r"0 \mathrm{pF}", response_text=r"$\boxed{1 \mathrm{pF}}$", truncated=False)["correct"] is False
+
+    # Sign flip and Celsius same-unit comparison (0 °C vs 2 °C rejected, 0 °C vs 273.15 K accepted):
+    assert verify_physics_response(gold=r"-1 \mathrm{nm}", response_text=r"$\boxed{1 \mathrm{nm}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"0^\circ \mathrm{C}", response_text=r"$\boxed{2^\circ \mathrm{C}}$", truncated=False)["correct"] is False
+    assert verify_physics_response(gold=r"0^\circ \mathrm{C}", response_text=r"$\boxed{0^\circ \mathrm{C}}$", truncated=False)["correct"] is True
 
 
 def test_physics_symbolic_multi_quantity_and_malformed():
