@@ -1,0 +1,59 @@
+{
+  "created_utc": "2026-12-20T10:32:40Z",
+  "countdown_s_err_v1": {
+    "path": "outputs/rlvr/phase4_ext/manifests/frozen_countdown_err_bank_v1.jsonl",
+    "sha256": "96cbdacb4e070ef843e60efd624cd4602285655e4aeebabcf0d81eedb99bb449",
+    "n_problems": 63,
+    "k_samples": 16,
+    "manual_verified_pct": 100.0,
+    "by_err_type": {
+      "arithmetic_miscalculation": 41,
+      "explicit_wrong_conclusion_commitment": 20,
+      "invalid_number_usage_claim": 2
+    },
+    "prefix_tokens_range": [
+      128,
+      2936
+    ],
+    "max_prefix_rep4": 0.38014
+  },
+  "coding_s_err_v1": {
+    "path": "outputs/rlvr/phase4_ext/manifests/frozen_coding_err_bank_v1.jsonl",
+    "sha256": "1c3066a53cfa14fac3265a3f18f005013f854a25f8c1f1bb368bc5cd72ebe36a",
+    "n_problems": 45,
+    "k_samples": 16,
+    "tier1_unit_test_verified_pct": 100.0,
+    "manual_verified_pct": 100.0,
+    "by_difficulty": {
+      "medium": 16,
+      "easy": 13,
+      "hard": 16
+    },
+    "by_draft_exec_status": {
+      "assertion_failed": 32,
+      "runtime_error": 13
+    },
+    "prefix_tokens_range": [
+      440,
+      2942
+    ],
+    "max_prefix_rep4": 0.24835,
+    "rejected_during_manual_audit": {
+      "47eacbf5c0ebe392": "Starter stub (def power_mod: pass), not model implementation",
+      "4be072277e25f035": "Half-commented stub with inline self-correction comment",
+      "6cf4d62f119335b0": "Draft failed only with NameError (missing HTTPStatus import)",
+      "bc1fdc6e6270bd43": "Draft already contains inline self-correction comment on isoweekday",
+      "d8c74c35612ddc49": "Draft failed only with NameError (missing os import)",
+      "ea2d59b670cd56f0": "Incomplete 3-line draft stub before function body written",
+      "f077962486d5244a": "Draft failed only with NameError (missing math import)",
+      "0b8caa451d39f6f2": "Tier 2 only (dropped to keep Coding bank 100% Tier 1 unit-test-verified drafts)"
+    }
+  },
+  "humaneval_plus_164": {
+    "path": "outputs/rlvr/phase4_ext/manifests/humaneval_plus_164.jsonl",
+    "sha256": "0eee4c377c3b14289124bd3fa12dcaa22d64c8e6e898d6cfcc1ec89921c1386e",
+    "n_problems": 164,
+    "group_size": 8,
+    "rl_stage_overlaps": 0
+  }
+}
