@@ -1,0 +1,112 @@
+{
+  "description": "Pre-training 12K candidate-domain qualification and equal-sampling advantage shares (DeepSeek-R1-Distill-Qwen-1.5B, T=0.80, top_p=1.00, top_k=-1, G=8).",
+  "pilot_mixture_note": "Pilot Countdown slice combined 3- and 4-number problems; final training was restricted to 4-number Countdown and Knights & Knaves was excluded.",
+  "by_domain": {
+    "math_deepscaler": {
+      "n_problems": 64,
+      "n_trajectories": 512,
+      "status": "retained_in_training_mix",
+      "pass_at_1": 0.5195,
+      "pass_at_4": 0.6853,
+      "pass_at_8": 0.7344,
+      "truncation_rate_12k": 0.293,
+      "cjk_rate": 0.0,
+      "length_mean": 7079.6,
+      "length_median": 6187.0,
+      "rloo_informative_frac": 0.4219,
+      "pkpo_informative_frac": 0.25,
+      "rloo_mean_abs_adv": 0.18415,
+      "pkpo_mean_abs_adv": 0.14509,
+      "unit_brevity_adv_global_cap": 0.12124,
+      "equal_mix_nominal_share": 0.3333,
+      "equal_mix_rloo_abs_adv_share": 0.2406,
+      "equal_mix_pkpo_abs_adv_share": 0.2771,
+      "unit_brevity_to_pkpo_ratio": 0.836
+    },
+    "coding_kodcode": {
+      "n_problems": 48,
+      "n_trajectories": 384,
+      "status": "retained_in_training_mix",
+      "pass_at_1": 0.5417,
+      "pass_at_4": 0.7378,
+      "pass_at_8": 0.7917,
+      "truncation_rate_12k": 0.138,
+      "cjk_rate": 0.0234,
+      "length_mean": 5531.9,
+      "length_median": 4335.5,
+      "rloo_informative_frac": 0.5625,
+      "pkpo_informative_frac": 0.2708,
+      "rloo_mean_abs_adv": 0.21875,
+      "pkpo_mean_abs_adv": 0.1869,
+      "unit_brevity_adv_global_cap": 0.15991,
+      "equal_mix_nominal_share": 0.3333,
+      "equal_mix_rloo_abs_adv_share": 0.2859,
+      "equal_mix_pkpo_abs_adv_share": 0.3569,
+      "unit_brevity_to_pkpo_ratio": 0.856
+    },
+    "logic_countdown": {
+      "n_problems": 48,
+      "n_trajectories": 384,
+      "status": "retained_in_training_mix",
+      "pass_at_1": 0.4453,
+      "pass_at_4": 0.7491,
+      "pass_at_8": 0.8125,
+      "truncation_rate_12k": 0.1719,
+      "cjk_rate": 0.0,
+      "length_mean": 4903.9,
+      "length_median": 3608.0,
+      "rloo_informative_frac": 0.7917,
+      "pkpo_informative_frac": 0.3958,
+      "rloo_mean_abs_adv": 0.36235,
+      "pkpo_mean_abs_adv": 0.19167,
+      "unit_brevity_adv_global_cap": 0.27917,
+      "equal_mix_nominal_share": 0.3333,
+      "equal_mix_rloo_abs_adv_share": 0.4735,
+      "equal_mix_pkpo_abs_adv_share": 0.366,
+      "unit_brevity_to_pkpo_ratio": 1.457
+    },
+    "logic_knights_knaves": {
+      "n_problems": 48,
+      "n_trajectories": 384,
+      "status": "excluded_from_training",
+      "pass_at_1": 0.0417,
+      "pass_at_4": 0.1339,
+      "pass_at_8": 0.2083,
+      "truncation_rate_12k": 0.4375,
+      "cjk_rate": 0.1094,
+      "length_mean": 9471.4,
+      "length_median": 11137.5,
+      "rloo_informative_frac": 0.2083,
+      "pkpo_informative_frac": 0.2083,
+      "rloo_mean_abs_adv": 0.07143,
+      "pkpo_mean_abs_adv": 0.17857,
+      "unit_brevity_adv_global_cap": 0.04497,
+      "equal_mix_nominal_share": null,
+      "equal_mix_rloo_abs_adv_share": null,
+      "equal_mix_pkpo_abs_adv_share": null,
+      "unit_brevity_to_pkpo_ratio": null
+    }
+  },
+  "pilot_screening_audits": {
+    "math_deepscaler": {
+      "raw_rows": 40315,
+      "duplicate_rows_collapsed": 1348,
+      "conflicting_answer_groups_excluded": 188,
+      "holdout_contaminated_groups_excluded": 662,
+      "clean_pool_size": 38111,
+      "target_parse_audit_passed": "200/200"
+    },
+    "coding_kodcode_pilot": {
+      "raw_rows": 10000,
+      "holdout_contaminated_excluded": 115,
+      "gold_candidates_checked": 144,
+      "gold_candidates_passed": 117,
+      "gold_candidates_failed": 27,
+      "gold_failed_statuses": {
+        "runtime_error": 25,
+        "assertion_failed": 1,
+        "import_error": 1
+      }
+    }
+  }
+}

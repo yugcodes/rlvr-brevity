@@ -1,0 +1,47 @@
+{
+  "description": "Final 1,800-item three-domain training manifest decontamination and reference-solution pre-verification audit.",
+  "seed": 42,
+  "per_domain_train": 600,
+  "total_train": 1800,
+  "disjointness_verified": true,
+  "physics_untouched": true,
+  "files_sha256": {
+    "train_math_deepscaler.jsonl": "c6c95a67af0b95bba504310f3dc559da4ba21a709ff8c11a5379af1ff0557be6",
+    "train_coding_kodcode.jsonl": "8962612b11d749514107e294ce403e2c19f6e0b744514b1a4211b0491173b579",
+    "train_logic_countdown_4num.jsonl": "d5c423bd19b6505f22eb99d0d67fdd1167563d8272cfb78669fb6e52b9a96b99",
+    "train_3domain_interleaved.jsonl": "f8a86d31762b94a7a657d3ddfa7d1546e3f2baf2f1be82601a4575b02312a9e8",
+    "eval_coding_kodcode_heldout.jsonl": "e20f860a758000806c79c5c1432956578c89f93954d34207b68875be365f8d06",
+    "eval_logic_countdown_heldout.jsonl": "1129fd4ed1a128da8c1e538e98e58e998b833ac1f67152eef52454045b4b3ea4",
+    "microscope_deepscaler_expansion_pool.jsonl": "28772bc026c5fd7a199d0937e14a4dd5074757af4490a3dde15d2eaeedfa784d"
+  },
+  "math_deepscaler": {
+    "raw_rows": 40315,
+    "duplicate_rows_collapsed": 1348,
+    "conflicting_answer_groups_excluded": 188,
+    "holdout_contaminated_groups_excluded": 662,
+    "clean_decontaminated_pool_size": 38111,
+    "target_parse_audit_ok": "200/200",
+    "train_n": 600
+  },
+  "coding_kodcode": {
+    "raw_rows": 10000,
+    "holdout_contaminated_excluded": 115,
+    "gold_candidates_checked": 1008,
+    "gold_candidates_passed": 847,
+    "gold_pass_rate": 0.8403,
+    "gold_failed_statuses": {
+      "runtime_error": 134,
+      "import_error": 20,
+      "assertion_failed": 6,
+      "wall_timeout": 1
+    },
+    "train_n": 600,
+    "eval_heldout_n": 96
+  },
+  "logic_countdown": {
+    "unique_4num_available": 30286,
+    "train_4num_n": 600,
+    "eval_4num_n": 64,
+    "eval_3num_n": 32
+  }
+}

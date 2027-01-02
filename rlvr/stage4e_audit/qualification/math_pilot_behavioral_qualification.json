@@ -1,0 +1,156 @@
+{
+  "description": "Exploratory starting-policy MATH behavioral pilot (DeepSeek-R1-Distill-Qwen-1.5B, T=0.80, top_p=1.00, top_k=-1, G=8, N=10 problems per level).",
+  "scope": "exploratory_pilot_10_problems_per_level",
+  "by_level": {
+    "Level 1": {
+      "n_problems": 10,
+      "n_trajectories": 80,
+      "natural_acc_by_budget": {
+        "512": 0.0,
+        "1024": 0.0125,
+        "2048": 0.475,
+        "4096": 0.875,
+        "6144": 0.925,
+        "8192": 0.9625
+      },
+      "forced_stop_acc_by_budget": {
+        "512": 0.7,
+        "1024": 0.9125,
+        "2048": 0.975,
+        "4096": 0.9625,
+        "6144": 1.0,
+        "8192": 0.9875
+      },
+      "earliest_correct_token_mean": 1355.5,
+      "earliest_correct_token_ci95": [
+        1009.6,
+        1782.3
+      ],
+      "post_solution_token_share_mean": 0.4307,
+      "post_solution_token_share_ci95": [
+        0.333,
+        0.5384
+      ]
+    },
+    "Level 2": {
+      "n_problems": 10,
+      "n_trajectories": 80,
+      "natural_acc_by_budget": {
+        "512": 0.0,
+        "1024": 0.05,
+        "2048": 0.3625,
+        "4096": 0.8875,
+        "6144": 0.925,
+        "8192": 0.925
+      },
+      "forced_stop_acc_by_budget": {
+        "512": 0.625,
+        "1024": 0.8125,
+        "2048": 0.8375,
+        "4096": 0.925,
+        "6144": 0.925,
+        "8192": 0.925
+      },
+      "earliest_correct_token_mean": 1454.4,
+      "earliest_correct_token_ci95": [
+        1057.3,
+        1898.2
+      ],
+      "post_solution_token_share_mean": 0.3816,
+      "post_solution_token_share_ci95": [
+        0.2965,
+        0.4733
+      ]
+    },
+    "Level 3": {
+      "n_problems": 10,
+      "n_trajectories": 80,
+      "natural_acc_by_budget": {
+        "512": 0.0,
+        "1024": 0.05,
+        "2048": 0.3625,
+        "4096": 0.7125,
+        "6144": 0.8625,
+        "8192": 0.875
+      },
+      "forced_stop_acc_by_budget": {
+        "512": 0.3625,
+        "1024": 0.65,
+        "2048": 0.8375,
+        "4096": 0.875,
+        "6144": 0.8875,
+        "8192": 0.8875
+      },
+      "earliest_correct_token_mean": 1596.3,
+      "earliest_correct_token_ci95": [
+        1079.9,
+        2235.0
+      ],
+      "post_solution_token_share_mean": 0.4446,
+      "post_solution_token_share_ci95": [
+        0.3518,
+        0.5461
+      ]
+    },
+    "Level 4": {
+      "n_problems": 10,
+      "n_trajectories": 80,
+      "natural_acc_by_budget": {
+        "512": 0.0,
+        "1024": 0.0,
+        "2048": 0.2375,
+        "4096": 0.5875,
+        "6144": 0.75,
+        "8192": 0.825
+      },
+      "forced_stop_acc_by_budget": {
+        "512": 0.2625,
+        "1024": 0.5875,
+        "2048": 0.65,
+        "4096": 0.75,
+        "6144": 0.875,
+        "8192": 0.8875
+      },
+      "earliest_correct_token_mean": 2473.7,
+      "earliest_correct_token_ci95": [
+        1656.4,
+        3683.0
+      ],
+      "post_solution_token_share_mean": 0.3305,
+      "post_solution_token_share_ci95": [
+        0.2019,
+        0.4739
+      ]
+    },
+    "Level 5": {
+      "n_problems": 10,
+      "n_trajectories": 80,
+      "natural_acc_by_budget": {
+        "512": 0.0,
+        "1024": 0.0125,
+        "2048": 0.075,
+        "4096": 0.2875,
+        "6144": 0.45,
+        "8192": 0.4875
+      },
+      "forced_stop_acc_by_budget": {
+        "512": 0.0625,
+        "1024": 0.1875,
+        "2048": 0.3875,
+        "4096": 0.5375,
+        "6144": 0.6,
+        "8192": 0.625
+      },
+      "earliest_correct_token_mean": 3194.8,
+      "earliest_correct_token_ci95": [
+        2369.5,
+        3927.2
+      ],
+      "post_solution_token_share_mean": 0.2405,
+      "post_solution_token_share_ci95": [
+        0.1543,
+        0.341
+      ]
+    }
+  }
+}

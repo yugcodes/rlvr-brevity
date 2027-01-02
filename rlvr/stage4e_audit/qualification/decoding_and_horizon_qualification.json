@@ -1,0 +1,179 @@
+{
+  "description": "Pre-training checkpoint comparison (N=32, 8K, G=8), decoding CJK screen, and mid-trace (p50, N=40) continuation horizon reversal.",
+  "checkpoint_comparison_8k": [
+    {
+      "label": "deepseek_r1_1p5b_T0.60_8k",
+      "model": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": -1,
+      "budget": 8192,
+      "pass_at_1": 0.4766,
+      "pass_at_4": 0.6473,
+      "pass_at_8": 0.6875,
+      "truncation_rate": 0.4648,
+      "rloo_informative_frac": 0.4375,
+      "pkpo_informative_frac": 0.1875
+    },
+    {
+      "label": "deepseek_r1_1p5b_T1.00_8k",
+      "model": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": -1,
+      "budget": 8192,
+      "pass_at_1": 0.4805,
+      "pass_at_4": 0.7201,
+      "pass_at_8": 0.8125,
+      "truncation_rate": 0.4492,
+      "rloo_informative_frac": 0.625,
+      "pkpo_informative_frac": 0.4062
+    },
+    {
+      "label": "qwen3_nt_matched_T0.60",
+      "model": "Qwen/Qwen3-1.7B",
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": -1,
+      "budget": 8192,
+      "pass_at_1": 0.3477,
+      "pass_at_4": 0.5741,
+      "pass_at_8": 0.6562,
+      "truncation_rate": 0.0469,
+      "rloo_informative_frac": 0.5938,
+      "pkpo_informative_frac": 0.375
+    },
+    {
+      "label": "qwen3_nt_matched_T1.00",
+      "model": "Qwen/Qwen3-1.7B",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": -1,
+      "budget": 8192,
+      "pass_at_1": 0.3477,
+      "pass_at_4": 0.558,
+      "pass_at_8": 0.6562,
+      "truncation_rate": 0.0078,
+      "rloo_informative_frac": 0.5625,
+      "pkpo_informative_frac": 0.3125
+    },
+    {
+      "label": "qwen3_nt_native_T0.70_p0.80_k20",
+      "model": "Qwen/Qwen3-1.7B",
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "budget": 8192,
+      "pass_at_1": 0.3516,
+      "pass_at_4": 0.5594,
+      "pass_at_8": 0.6562,
+      "truncation_rate": 0.0469,
+      "rloo_informative_frac": 0.5312,
+      "pkpo_informative_frac": 0.3438
+    },
+    {
+      "label": "qwen3_think_matched_T0.60",
+      "model": "Qwen/Qwen3-1.7B",
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": -1,
+      "budget": 8192,
+      "pass_at_1": 0.4648,
+      "pass_at_4": 0.608,
+      "pass_at_8": 0.625,
+      "truncation_rate": 0.5156,
+      "rloo_informative_frac": 0.4062,
+      "pkpo_informative_frac": 0.1875
+    },
+    {
+      "label": "qwen3_think_matched_T1.00",
+      "model": "Qwen/Qwen3-1.7B",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": -1,
+      "budget": 8192,
+      "pass_at_1": 0.4219,
+      "pass_at_4": 0.5821,
+      "pass_at_8": 0.6562,
+      "truncation_rate": 0.5625,
+      "rloo_informative_frac": 0.4375,
+      "pkpo_informative_frac": 0.25
+    },
+    {
+      "label": "qwen3_think_native_T0.60_p0.95_k20",
+      "model": "Qwen/Qwen3-1.7B",
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 20,
+      "budget": 8192,
+      "pass_at_1": 0.4492,
+      "pass_at_4": 0.6067,
+      "pass_at_8": 0.6562,
+      "truncation_rate": 0.5352,
+      "rloo_informative_frac": 0.4375,
+      "pkpo_informative_frac": 0.2188
+    },
+    {
+      "label": "qwen3_think_native_T1.00_p0.95_k20",
+      "model": "Qwen/Qwen3-1.7B",
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "budget": 8192,
+      "pass_at_1": 0.418,
+      "pass_at_4": 0.5571,
+      "pass_at_8": 0.5938,
+      "truncation_rate": 0.5625,
+      "rloo_informative_frac": 0.4062,
+      "pkpo_informative_frac": 0.1875
+    }
+  ],
+  "exact_on_policy_decoding_screen": {
+    "rejected_T1.00_p1.00_8k": {
+      "pass_at_1": 0.4102,
+      "pass_at_4": 0.5911,
+      "pass_at_8": 0.6562,
+      "truncation_rate": 0.516,
+      "cjk_drift_rate": 0.27,
+      "delta_pass_at_4_pp": -12.9
+    },
+    "selected_T0.80_p1.00_12k": {
+      "pass_at_1": 0.5273,
+      "pass_at_4": 0.7491,
+      "pass_at_8": 0.875,
+      "truncation_rate": 0.332,
+      "cjk_drift_rate": 0.0,
+      "severe_repetition_rate": 0.0
+    }
+  },
+  "p50_continuation_by_horizon": {
+    "2048": {
+      "v_stop": 0.23125,
+      "v_cont": 0.12812,
+      "u_continue": -0.10312,
+      "truncation_rate": 0.81875,
+      "actual_tokens_mean": 1912.4
+    },
+    "6144": {
+      "v_stop": 0.23125,
+      "v_cont": 0.32344,
+      "u_continue": 0.09219,
+      "truncation_rate": 0.50156,
+      "actual_tokens_mean": 4544.9
+    },
+    "8192": {
+      "v_stop": 0.23125,
+      "v_cont": 0.3625,
+      "u_continue": 0.13125,
+      "truncation_rate": 0.4125,
+      "actual_tokens_mean": 5489.1
+    },
+    "12288": {
+      "v_stop": 0.23125,
+      "v_cont": 0.43125,
+      "u_continue": 0.2,
+      "truncation_rate": 0.25469,
+      "actual_tokens_mean": 6816.1
+    }
+  }
+}
